@@ -158,3 +158,6 @@ EXPORTS
     ag_scene_translucent_get @156
     ag_scene_translucent_mesh @157
     ag_scene_translucent_set @158
+    ag_scene_projection_get @159
+    ag_scene_projection_set @160
+    ag_scene_project @161

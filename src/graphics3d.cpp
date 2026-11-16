@@ -1,6 +1,7 @@
 #include "internal.hpp"
 #include <ass_graphics/scene_lighting.h>
 #include <ass_graphics/scene_translucent.h>
+#include <ass_graphics/scene_projection.h>
 #include "blur_ps.h"
 #include "quad_vs.h"
 #include "scene_ps.h"
@@ -38,6 +39,8 @@ struct SceneConstants
     XMFLOAT4 water_color, water_params;
 };
 static_assert(sizeof(SceneConstants) == 352);
+static_assert(sizeof(ag_scene_projection_options) == 16);
+static_assert(sizeof(ag_scene_projected_point) == 16);
 static_assert(sizeof(ag_scene_water_options) == 32);
 static_assert(sizeof(ag_scene_vertex_fog_options) == 24);
 static_assert(sizeof(ag_scene_sky_options) == 40);
@@ -67,6 +70,8 @@ struct Scene final : Surface
     ag_scene_lighting_options lighting{default_lighting()};
     ag_scene_radial_fog_options radial_fog{
         sizeof(ag_scene_radial_fog_options), 0, 0, 0, 0, 100, {1, 1, 1, 1}};
+    ag_scene_projection_options projection_settings{sizeof(ag_scene_projection_options), AG_SCENE_PERSPECTIVE,
+                                                    10, 0};
     ag_camera camera{{0, 1.5f, -4}, {0, 0, 0}, {0, 1, 0}, .85f, .01f, 1000};
     ag_scene_sky_options sky_settings{sizeof(ag_scene_sky_options), 0, {1, 1, 1, 1}, {.25f, .5f, .9f, 1}};
     std::vector<ag_vertex> vertices;
@@ -98,6 +103,26 @@ struct Scene final : Surface
     UINT width{}, height{};
     std::wstring capture_path;
     Scene(Context *c, bool w) : Surface(Kind::Scene, c), warp(w), painter(c) {}
+    XMMATRIX view_matrix() const
+    {
+        auto load = [](ag_vec3 v) { return XMVectorSet(v.x, v.y, v.z, 0); };
+        return XMMatrixLookAtLH(load(camera.eye), load(camera.target), load(camera.up));
+    }
+    XMMATRIX projection_matrix(float aspect) const
+    {
+        if (projection_settings.mode == AG_SCENE_ORTHOGRAPHIC)
+        {
+            // Explicit LH coefficients avoid DirectXMath's debug-only 1e-5
+            // size assertions for valid small world spans. Device depth is [0,1].
+            const float zScale = 1.f / (camera.far_z - camera.near_z);
+            require(finite(zScale) && finite(camera.near_z * zScale),
+                    L"Unrepresentable orthographic clip range");
+            return XMMatrixSet(2.f / (projection_settings.vertical_span * aspect), 0, 0, 0, 0,
+                               2.f / projection_settings.vertical_span, 0, 0, 0, 0, zScale, 0, 0, 0,
+                               -camera.near_z * zScale, 1);
+        }
+        return XMMatrixPerspectiveFovLH(camera.fov_y, aspect, camera.near_z, camera.far_z);
+    }
     void targets()
     {
         ComPtr<ID3D11Texture2D> back;
@@ -300,9 +325,7 @@ struct Scene final : Surface
         immediate->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
         auto load = [](ag_vec3 v) { return XMVectorSet(v.x, v.y, v.z, 0); };
         SceneConstants cb{};
-        XMStoreFloat4x4(&cb.matrix, XMMatrixLookAtLH(load(camera.eye), load(camera.target), load(camera.up)) *
-                                        XMMatrixPerspectiveFovLH(camera.fov_y, float(width) / height,
-                                                                 camera.near_z, camera.far_z));
+        XMStoreFloat4x4(&cb.matrix, view_matrix() * projection_matrix(float(width) / height));
         cb.options = {1.f / width, 1.f / height, blur, 0};
         const auto &l = lighting;
         const auto direction = XMVector3Normalize(load(l.sun_direction));
@@ -327,6 +350,7 @@ struct Scene final : Surface
         const auto right = XMVector3Normalize(XMVector3Cross(load(camera.up), forward));
         const auto up = XMVector3Cross(forward, right);
         XMStoreFloat4(&cb.sky_forward, forward);
+        cb.sky_forward.w = float(projection_settings.mode);
         XMStoreFloat4(&cb.sky_right, right);
         XMStoreFloat4(&cb.sky_up, up);
         cb.sky_up.w = std::tan(camera.fov_y * .5f);
@@ -521,6 +545,97 @@ struct Scene final : Surface
 };
 } // namespace ag
 using namespace ag;
+ag_result ag_scene_projection_get(ag_handle h, ag_scene_projection_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options, L"Null projection descriptor");
+            *options = p->projection_settings;
+        });
+}
+ag_result ag_scene_projection_set(ag_handle h, const ag_scene_projection_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options && options->size == sizeof(*options) && options->mode <= AG_SCENE_ORTHOGRAPHIC &&
+                        options->reserved == 0 && finite(options->vertical_span) &&
+                        options->vertical_span >= 1e-6f && options->vertical_span <= 1e12f,
+                    L"Invalid projection descriptor");
+            if (options->mode == AG_SCENE_ORTHOGRAPHIC)
+            {
+                const float range = 1.f / (p->camera.far_z - p->camera.near_z);
+                require(finite(range) && finite(p->camera.near_z * range),
+                        L"Unrepresentable orthographic clip range");
+            }
+            p->projection_settings = *options;
+            std::lock_guard lock(p->mutex);
+            p->schedule_locked();
+        });
+}
+ag_result ag_scene_project(ag_handle h, const ag_vec3 *points, uint32_t count,
+                           ag_scene_projected_point *output)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(count <= 65536 && (!count || (points && output)), L"Invalid projection buffers");
+            if (!count)
+                return;
+            const auto begin = reinterpret_cast<uintptr_t>(points), out = reinterpret_cast<uintptr_t>(output);
+            const auto bytes = size_t(count) * sizeof(*points), outBytes = size_t(count) * sizeof(*output);
+            require(begin <= UINTPTR_MAX - bytes && out <= UINTPTR_MAX - outBytes &&
+                        (begin + bytes <= out || out + outBytes <= begin),
+                    L"Projection buffers overlap");
+            for (uint32_t i = 0; i < count; ++i)
+                require(finite(points[i].x) && finite(points[i].y) && finite(points[i].z),
+                        L"Nonfinite projection point");
+            RECT rect{};
+            require(GetClientRect(p->hwnd, &rect) && rect.right > 0 && rect.bottom > 0,
+                    L"Projection requires a nonzero client area", E_FAIL);
+            const auto view = p->view_matrix();
+            const auto transform = view * p->projection_matrix(float(rect.right) / rect.bottom);
+            require(!XMMatrixIsNaN(view) && !XMMatrixIsInfinite(view) && !XMMatrixIsNaN(transform) &&
+                        !XMMatrixIsInfinite(transform),
+                    L"Nonfinite projection transform");
+            const float scale = 96.f / dpi(p->hwnd);
+            const float halfWidth = rect.right * scale * .5f, halfHeight = rect.bottom * scale * .5f;
+            // All potentially failing validation precedes writes. No snapshot allocation:
+            // caller owns the disjoint output span for this synchronous UI-thread call.
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto world = XMVectorSet(points[i].x, points[i].y, points[i].z, 1);
+                const auto clip = XMVector4Transform(world, transform);
+                const float depth = XMVectorGetZ(XMVector4Transform(world, view));
+                ag_scene_projected_point result{0, 0, finite(depth) ? depth : 0, 0};
+                if (finite(depth) && depth >= p->camera.near_z && depth <= p->camera.far_z)
+                    result.flags |= AG_SCENE_PROJECT_IN_DEPTH;
+                const float w = XMVectorGetW(clip);
+                if (finite(w) && w != 0)
+                {
+                    const float x = XMVectorGetX(clip) / w, y = XMVectorGetY(clip) / w;
+                    const float sx = (1 + x) * halfWidth, sy = (1 - y) * halfHeight;
+                    if (finite(depth) && finite(sx) && finite(sy))
+                    {
+                        result.x = sx;
+                        result.y = sy;
+                        result.flags |= AG_SCENE_PROJECT_VALID;
+                        if ((result.flags & AG_SCENE_PROJECT_IN_DEPTH) && x >= -1 && x <= 1 && y >= -1 &&
+                            y <= 1)
+                            result.flags |= AG_SCENE_PROJECT_VISIBLE;
+                    }
+                }
+                output[i] = result;
+            }
+        });
+}
 ag_result ag_scene_translucent_get(ag_handle h, uint32_t layer, ag_scene_translucent_options *options)
 {
     return api(
@@ -819,6 +934,12 @@ ag_result ag_scene_camera(ag_handle h, const ag_camera *c)
                         c->fov_y > 0 && c->fov_y < 3.14f && c->near_z > 0 && c->far_z > c->near_z &&
                         finite(c->far_z),
                     L"Degenerate camera");
+            if (p->projection_settings.mode == AG_SCENE_ORTHOGRAPHIC)
+            {
+                const float range = 1.f / (c->far_z - c->near_z);
+                require(finite(range) && finite(c->near_z * range),
+                        L"Unrepresentable orthographic clip range");
+            }
             p->camera = *c;
             std::lock_guard lock(p->mutex);
             p->schedule_locked();

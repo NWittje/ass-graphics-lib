@@ -2,6 +2,7 @@
 #include "ass_graphics.h"
 #include "scene_lighting.h"
 #include "scene_translucent.h"
+#include "scene_projection.h"
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -394,6 +395,22 @@ class Chart : public Surface
 class Scene : public Surface
 {
   public:
+    ag_scene_projection_options projection() const
+    {
+        ag_scene_projection_options value{};
+        check(ag_scene_projection_get(handle(), &value));
+        return value;
+    }
+    void projection(const ag_scene_projection_options &value)
+    {
+        check(ag_scene_projection_set(handle(), &value));
+    }
+    void project(std::span<const ag_vec3> points, std::span<ag_scene_projected_point> output) const
+    {
+        if (points.size() > 65536 || output.size() != points.size())
+            throw std::length_error("Invalid projection span size");
+        check(ag_scene_project(handle(), points.data(), uint32_t(points.size()), output.data()));
+    }
     void translucent(uint32_t layer, const ag_scene_translucent_options &value)
     {
         check(ag_scene_translucent_set(handle(), layer, &value));

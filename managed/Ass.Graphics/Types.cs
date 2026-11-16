@@ -260,3 +260,19 @@ public enum ControlStyle : uint
 {
     Flat = 1, Selected = 2, Foldout = 4, Expanded = 8, AlignCenter = 16, AlignRight = 32
 }
+
+public enum SceneProjectionMode : uint { Perspective=0, Orthographic=1 }
+[Flags]
+public enum SceneProjectFlags : uint { Valid=1, InDepth=2, Visible=4 }
+[StructLayout(LayoutKind.Sequential)]
+public struct SceneProjection {
+    public uint Size;
+    public SceneProjectionMode Mode;
+    public float VerticalSpan;
+    public uint Reserved;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct SceneProjectedPoint {
+    public float X,Y,Depth;
+    public SceneProjectFlags Flags;
+}

@@ -293,6 +293,13 @@ public sealed unsafe class Scene : Surface
     public void TranslucentMesh(uint layer, ReadOnlySpan<Vertex> vertices, ReadOnlySpan<uint> indices) {
         fixed(Vertex* v=vertices) fixed(uint* i=indices) GraphicsError.Check(Native.ag_scene_translucent_mesh(H,layer,v,(uint)vertices.Length,i,(uint)indices.Length));
     }
+    public SceneProjection GetProjection() { SceneProjection value;GraphicsError.Check(Native.ag_scene_projection_get(H,&value));return value; }
+    public void SetProjection(SceneProjection value) => GraphicsError.Check(Native.ag_scene_projection_set(H,&value));
+    /// <summary>Project to Scene-local DIPs and signed forward depth. Visibility is frustum-only, not occlusion.</summary>
+    public void Project(ReadOnlySpan<Vector3> points, Span<SceneProjectedPoint> output) {
+        if(points.Length>65536 || points.Length!=output.Length) throw new ArgumentException("Invalid projection span size");
+        fixed(Vector3* p=points) fixed(SceneProjectedPoint* o=output) GraphicsError.Check(Native.ag_scene_project(H,p,(uint)points.Length,o));
+    }
     public SceneWater GetWater() { SceneWater value;GraphicsError.Check(Native.ag_scene_water_get(H,&value));return value; }
     public void SetWater(SceneWater value) => GraphicsError.Check(Native.ag_scene_water_set(H,&value));
     public void ClearWater() => GraphicsError.Check(Native.ag_scene_water_clear(H));

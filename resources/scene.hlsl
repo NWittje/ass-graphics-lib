@@ -52,7 +52,7 @@ float4 ScenePS(Pixel p) : SV_TARGET
 struct QuadPixel { float4 position : SV_POSITION; float2 uv : TEXCOORD; };
 float4 WaterPS(Pixel p) : SV_TARGET
 {
-    float3 delta=eyeFogStart.xyz-p.world;
+    float3 delta = skyForward.w != 0 ? -skyForward.xyz : eyeFogStart.xyz-p.world;
     float cosine=saturate(abs(delta.y)*rsqrt(max(dot(delta,delta),1e-12)));
     float grazing=1-cosine;float squared=grazing*grazing;
     float alpha=waterColor.w+(1-waterColor.w)*waterParams.x*squared*squared*grazing;
@@ -70,7 +70,7 @@ QuadPixel QuadVS(uint id : SV_VertexID)
 Texture2D sceneTexture : register(t0);
 float4 SkyPS(QuadPixel p) : SV_TARGET
 {
-    float3 ray = normalize(skyForward.xyz + skyRight.xyz * ((p.uv.x * 2 - 1) * skyRight.w)
+    float3 ray = skyForward.w != 0 ? skyForward.xyz : normalize(skyForward.xyz + skyRight.xyz * ((p.uv.x * 2 - 1) * skyRight.w)
                            + skyUp.xyz * ((1 - p.uv.y * 2) * skyUp.w));
     return float4(lerp(skyHorizon.rgb, skyZenith.rgb, saturate(ray.y)), 1);
 }
