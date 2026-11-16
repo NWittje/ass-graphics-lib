@@ -6,7 +6,8 @@ extern "C"
 #endif
     /* Convenience API for translucent slot 0: opt-in horizontal-water mesh, drawn after terrain, before
        blur/UI. Depth-tested LESS_EQUAL, depth writes disabled, straight-alpha blending. Fixed unlit
-       RGB/opacity; vertex normal/color/alpha and terrain fog ignored. Fresnel adds
+       RGB/opacity; vertex normals/RGB and terrain fog ignored. Vertex alpha is ignored
+       unless optional scene_translucent_fog.h mode is enabled for slot0. Fresnel adds
        (1-opacity)*strength*(1-abs(dot(+Y,view)))^5 to opacity. Not a physical fluid/reflection/refraction
        model; caller supplies geometry. Size32; enabled0/1; finite color channels/opacity/strength in[0,1].
        Color.a ignored. Defaults disabled, opacity .35, strength0. Owning-UI-thread-only; CPU mesh/settings

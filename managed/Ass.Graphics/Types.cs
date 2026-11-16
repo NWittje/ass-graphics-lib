@@ -276,3 +276,10 @@ public struct SceneProjectedPoint {
     public float X,Y,Depth;
     public SceneProjectFlags Flags;
 }
+
+/// <summary>Independent translucent-layer vertex-alpha fog weight. Material opacity remains separate.</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SceneTranslucentFog {
+    public uint Size, Enabled;
+    public Color FogColor;
+}

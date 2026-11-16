@@ -7,7 +7,7 @@ cbuffer SceneConstants : register(b0)
     float4 radialOriginRange, radialColor;
     float4 skyHorizon, skyZenith, skyRight, skyUp, skyForward;
     float4 vertexFogColor;
-    float4 waterColor, waterParams;
+    float4 waterColor, waterParams, waterFog;
 };
 struct Vertex { float3 position : POSITION; float3 normal : NORMAL; float4 color : COLOR; };
 struct Pixel { float4 position : SV_POSITION; float3 normal : NORMAL; float4 color : COLOR; float3 world : TEXCOORD0; };
@@ -56,7 +56,13 @@ float4 WaterPS(Pixel p) : SV_TARGET
     float cosine=saturate(abs(delta.y)*rsqrt(max(dot(delta,delta),1e-12)));
     float grazing=1-cosine;float squared=grazing*grazing;
     float alpha=waterColor.w+(1-waterColor.w)*waterParams.x*squared*squared*grazing;
-    return float4(waterColor.rgb,alpha);
+    float4 result = float4(waterColor.rgb,alpha);
+    if (waterFog.w != 0) {
+        float f = saturate(p.color.a);
+        result.rgb = lerp(result.rgb,waterFog.rgb,f);
+        result.a *= 1-f;
+    }
+    return result;
 }
 QuadPixel QuadVS(uint id : SV_VertexID)
 {

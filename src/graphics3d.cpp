@@ -1,6 +1,6 @@
 #include "internal.hpp"
 #include <ass_graphics/scene_lighting.h>
-#include <ass_graphics/scene_translucent.h>
+#include <ass_graphics/scene_translucent_fog.h>
 #include <ass_graphics/scene_projection.h>
 #include "blur_ps.h"
 #include "quad_vs.h"
@@ -36,9 +36,10 @@ struct SceneConstants
     XMFLOAT4 radial_origin_range, radial_color;
     XMFLOAT4 sky_horizon, sky_zenith, sky_right, sky_up, sky_forward;
     XMFLOAT4 vertex_fog_color;
-    XMFLOAT4 water_color, water_params;
+    XMFLOAT4 water_color, water_params, water_fog;
 };
-static_assert(sizeof(SceneConstants) == 352);
+static_assert(sizeof(SceneConstants) == 368);
+static_assert(sizeof(ag_scene_translucent_fog_options) == 24);
 static_assert(sizeof(ag_scene_projection_options) == 16);
 static_assert(sizeof(ag_scene_projected_point) == 16);
 static_assert(sizeof(ag_scene_water_options) == 32);
@@ -53,6 +54,7 @@ struct TranslucentLayer
 {
     ag_scene_translucent_options settings{
         sizeof(ag_scene_translucent_options), 0, .35f, 0, {.1f, .4f, .6f, 1}};
+    ag_scene_translucent_fog_options fog{sizeof(ag_scene_translucent_fog_options), 0, {1, 1, 1, 1}};
     bool dirty{true};
     std::vector<ag_vertex> vertices, pending_vertices;
     std::vector<uint32_t> indices, pending_indices;
@@ -384,13 +386,15 @@ struct Scene final : Surface
         }
         immediate->OMSetRenderTargets(1, back_view.GetAddressOf(), nullptr);
         // Slots render in caller-selected order; they read terrain depth without writing it.
-        // The separate shader ignores vertex alpha, including terrain's fog weights.
+        // Optional layer fog reads this mesh's own weights; terrain fog remains independent.
         for (auto &layer : translucent)
             if (layer.settings.enabled && layer.vertex_buffer)
             {
                 cb.water_color = {layer.settings.color.r, layer.settings.color.g, layer.settings.color.b,
                                   layer.settings.opacity};
                 cb.water_params = {layer.settings.fresnel_strength, 0, 0, 0};
+                cb.water_fog = {layer.fog.fog_color.r, layer.fog.fog_color.g, layer.fog.fog_color.b,
+                                float(layer.fog.enabled)};
                 immediate->UpdateSubresource(constants.Get(), 0, nullptr, &cb, 0, 0);
                 immediate->OMSetRenderTargets(1, scene_view.GetAddressOf(), depth.Get());
                 immediate->OMSetDepthStencilState(water_depth.Get(), 0);
@@ -636,6 +640,43 @@ ag_result ag_scene_project(ag_handle h, const ag_vec3 *points, uint32_t count,
             }
         });
 }
+ag_result ag_scene_translucent_fog_get(ag_handle h, uint32_t layer, ag_scene_translucent_fog_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(layer < p->translucent.size() && options, L"Invalid translucent fog getter");
+            *options = p->translucent[layer].fog;
+        });
+}
+ag_result ag_scene_translucent_fog_set(ag_handle h, uint32_t layer,
+                                       const ag_scene_translucent_fog_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(layer < p->translucent.size() && options && options->size == sizeof(*options) &&
+                        options->enabled <= 1,
+                    L"Invalid translucent fog descriptor");
+            for (auto value :
+                 {options->fog_color.r, options->fog_color.g, options->fog_color.b, options->fog_color.a})
+                require(finite(value) && value >= 0 && value <= 1, L"Invalid translucent fog color");
+            auto &slot = p->translucent[layer];
+            // Enabling establishes the weight invariant once. While enabled, mesh
+            // submission maintains it; changing only color needs no repeated scan.
+            if (options->enabled && !slot.fog.enabled)
+                for (const auto &vertex : slot.vertices)
+                    require(vertex.color.a >= 0 && vertex.color.a <= 1,
+                            L"Existing translucent fog weight outside [0,1]");
+            slot.fog = *options;
+            std::lock_guard lock(p->mutex);
+            p->schedule_locked();
+        });
+}
 ag_result ag_scene_translucent_get(ag_handle h, uint32_t layer, ag_scene_translucent_options *options)
 {
     return api(
@@ -686,6 +727,8 @@ ag_result ag_scene_translucent_mesh(ag_handle h, uint32_t layer, const ag_vertex
                 for (auto value : {a.position.x, a.position.y, a.position.z, a.normal.x, a.normal.y,
                                    a.normal.z, a.color.r, a.color.g, a.color.b, a.color.a})
                     require(finite(value), L"Nonfinite water vertex");
+                if (slot.fog.enabled)
+                    require(a.color.a >= 0 && a.color.a <= 1, L"Translucent fog weight outside [0,1]");
             }
             for (uint32_t i = 0; i < count; ++i)
                 require(indices[i] < n, L"Water index out of range");

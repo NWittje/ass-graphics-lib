@@ -1,7 +1,7 @@
 #pragma once
 #include "ass_graphics.h"
 #include "scene_lighting.h"
-#include "scene_translucent.h"
+#include "scene_translucent_fog.h"
 #include "scene_projection.h"
 #include <memory>
 #include <span>
@@ -410,6 +410,16 @@ class Scene : public Surface
         if (points.size() > 65536 || output.size() != points.size())
             throw std::length_error("Invalid projection span size");
         check(ag_scene_project(handle(), points.data(), uint32_t(points.size()), output.data()));
+    }
+    ag_scene_translucent_fog_options translucent_fog(uint32_t layer) const
+    {
+        ag_scene_translucent_fog_options value{};
+        check(ag_scene_translucent_fog_get(handle(), layer, &value));
+        return value;
+    }
+    void translucent_fog(uint32_t layer, const ag_scene_translucent_fog_options &value)
+    {
+        check(ag_scene_translucent_fog_set(handle(), layer, &value));
     }
     void translucent(uint32_t layer, const ag_scene_translucent_options &value)
     {

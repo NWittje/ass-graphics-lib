@@ -6,7 +6,8 @@ extern "C"
 #endif
     /* Four independent translucent mesh slots, 0..3. Water convenience API uses 0.
        Uses ag_vertex layout40, with fixed unlit RGB and opacity independent of
-       vertex colors/alpha and terrain fog. All attributes must still be finite.
+       vertex RGB and terrain fog. Vertex alpha is ignored unless the optional
+       scene_translucent_fog.h mode is enabled. All attributes must be finite.
        Terrain renders first. Slots draw in ascending order, triangle submission
        order within each slot, depth-tested LESS_EQUAL with depth writes disabled.
        There is no automatic triangle sorting: callers choose order back-to-front;

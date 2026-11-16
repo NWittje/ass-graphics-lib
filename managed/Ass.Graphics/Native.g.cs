@@ -288,4 +288,8 @@ public static unsafe class Native {
  public static extern int ag_scene_projection_set(GraphicsHandle scene, SceneProjection* options);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
  public static extern int ag_scene_project(GraphicsHandle scene, Vector3* points, uint count, SceneProjectedPoint* output);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_translucent_fog_get(GraphicsHandle scene, uint layer, SceneTranslucentFog* options);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_translucent_fog_set(GraphicsHandle scene, uint layer, SceneTranslucentFog* options);
 }

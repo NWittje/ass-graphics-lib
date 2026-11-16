@@ -293,6 +293,8 @@ public sealed unsafe class Scene : Surface
     public void TranslucentMesh(uint layer, ReadOnlySpan<Vertex> vertices, ReadOnlySpan<uint> indices) {
         fixed(Vertex* v=vertices) fixed(uint* i=indices) GraphicsError.Check(Native.ag_scene_translucent_mesh(H,layer,v,(uint)vertices.Length,i,(uint)indices.Length));
     }
+    public SceneTranslucentFog GetTranslucentFog(uint layer) { SceneTranslucentFog value;GraphicsError.Check(Native.ag_scene_translucent_fog_get(H,layer,&value));return value; }
+    public void SetTranslucentFog(uint layer, SceneTranslucentFog value) => GraphicsError.Check(Native.ag_scene_translucent_fog_set(H,layer,&value));
     public SceneProjection GetProjection() { SceneProjection value;GraphicsError.Check(Native.ag_scene_projection_get(H,&value));return value; }
     public void SetProjection(SceneProjection value) => GraphicsError.Check(Native.ag_scene_projection_set(H,&value));
     /// <summary>Project to Scene-local DIPs and signed forward depth. Visibility is frustum-only, not occlusion.</summary>
