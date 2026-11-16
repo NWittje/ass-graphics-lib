@@ -2,12 +2,15 @@
 #include <ass_graphics/scene_lighting.h>
 #include <ass_graphics/scene_translucent_fog.h>
 #include <ass_graphics/scene_projection.h>
+#include <ass_graphics/scene_visibility.h>
 #include "blur_ps.h"
 #include "quad_vs.h"
 #include "scene_ps.h"
 #include "scene_vs.h"
 #include "sky_ps.h"
 #include "water_ps.h"
+#include "visibility_ps.h"
+#include <cstring>
 #include <DirectXMath.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -93,7 +96,11 @@ struct Scene final : Surface
     ComPtr<ID3D11Buffer> vertex_buffer, index_buffer, constants;
     ComPtr<ID3D11VertexShader> vertex_shader, quad_shader;
     ComPtr<ID3D11PixelShader> pixel_shader, blur_shader;
-    ComPtr<ID3D11PixelShader> sky_shader;
+    ComPtr<ID3D11PixelShader> sky_shader, visibility_shader;
+    ComPtr<ID3D11Texture2D> visibility_texture, visibility_staging;
+    ComPtr<ID3D11RenderTargetView> visibility_view;
+    ComPtr<ID3D11DepthStencilView> visibility_depth;
+    UINT visibility_width{}, visibility_height{};
     ComPtr<ID3D11InputLayout> layout;
     ComPtr<ID3D11RasterizerState> solid, wire;
     ComPtr<ID3D11SamplerState> sampler;
@@ -159,29 +166,104 @@ struct Scene final : Surface
         d2d_context->SetDpi(float(dpi(hwnd)), float(dpi(hwnd)));
         overlay_dirty = true;
     }
+    // GPU-only state is shared by presentation and offscreen visibility. Neither
+    // device creation nor ID readback needs a swap chain or window activation.
+    void device_resources()
+    {
+        if (device)
+            return;
+        try
+        {
+            UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+#ifdef _DEBUG
+            flags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+            D3D_FEATURE_LEVEL level{}, requested = D3D_FEATURE_LEVEL_11_0;
+            auto create = [&]
+            {
+                return D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE,
+                                         nullptr, flags, &requested, 1, D3D11_SDK_VERSION, &device, &level,
+                                         &immediate);
+            };
+            HRESULT hr = create();
+            if (hr == DXGI_ERROR_SDK_COMPONENT_MISSING)
+            {
+                flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+                hr = create();
+            }
+            check(hr, L"D3D11 feature level 11 device failed");
+            check(device->CreateVertexShader(scene_vs, sizeof(scene_vs), nullptr, &vertex_shader),
+                  L"Vertex shader failed");
+            check(device->CreatePixelShader(scene_ps, sizeof(scene_ps), nullptr, &pixel_shader),
+                  L"Pixel shader failed");
+            check(device->CreateVertexShader(quad_vs, sizeof(quad_vs), nullptr, &quad_shader),
+                  L"Quad shader failed");
+            check(device->CreatePixelShader(blur_ps, sizeof(blur_ps), nullptr, &blur_shader),
+                  L"Blur shader failed");
+            check(device->CreatePixelShader(water_ps, sizeof(water_ps), nullptr, &water_shader),
+                  L"Water shader failed");
+            D3D11_DEPTH_STENCIL_DESC waterDepth{};
+            waterDepth.DepthEnable = TRUE;
+            waterDepth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+            waterDepth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+            check(device->CreateDepthStencilState(&waterDepth, &water_depth), L"Water depth state failed");
+            check(device->CreatePixelShader(sky_ps, sizeof(sky_ps), nullptr, &sky_shader),
+                  L"Sky shader failed");
+            D3D11_INPUT_ELEMENT_DESC input[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+                                                 offsetof(ag_vertex, position), D3D11_INPUT_PER_VERTEX_DATA,
+                                                 0},
+                                                {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+                                                 offsetof(ag_vertex, normal), D3D11_INPUT_PER_VERTEX_DATA, 0},
+                                                {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+                                                 offsetof(ag_vertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0}};
+            check(device->CreateInputLayout(input, 3, scene_vs, sizeof(scene_vs), &layout),
+                  L"Vertex layout failed");
+            D3D11_BUFFER_DESC cb{};
+            cb.ByteWidth = sizeof(SceneConstants);
+            cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            check(device->CreateBuffer(&cb, nullptr, &constants), L"Constant buffer failed");
+            D3D11_RASTERIZER_DESC raster{};
+            raster.FillMode = D3D11_FILL_SOLID;
+            raster.CullMode = D3D11_CULL_NONE;
+            raster.DepthClipEnable = TRUE;
+            check(device->CreateRasterizerState(&raster, &solid), L"Rasterizer failed");
+            raster.FillMode = D3D11_FILL_WIREFRAME;
+            check(device->CreateRasterizerState(&raster, &wire), L"Wire rasterizer failed");
+            D3D11_SAMPLER_DESC sd{};
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            sd.MaxLOD = D3D11_FLOAT32_MAX;
+            check(device->CreateSamplerState(&sd, &sampler), L"Sampler failed");
+            D3D11_BLEND_DESC bd{};
+            bd.RenderTarget[0].BlendEnable = TRUE;
+            bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+            bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+            bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+            bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            check(device->CreateBlendState(&bd, &blend), L"Blend state failed");
+            check(
+                device->CreatePixelShader(visibility_ps, sizeof(visibility_ps), nullptr, &visibility_shader),
+                L"Visibility shader failed");
+            mesh_dirty = true;
+            for (auto &layer : translucent)
+                layer.dirty = true;
+        }
+        catch (...)
+        {
+            reset();
+            throw;
+        }
+    }
     void initialize()
     {
+        device_resources();
         RECT r{};
         GetClientRect(hwnd, &r);
         width = std::max(1L, r.right);
         height = std::max(1L, r.bottom);
-        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-#ifdef _DEBUG
-        flags |= D3D11_CREATE_DEVICE_DEBUG;
-#endif
-        D3D_FEATURE_LEVEL level{}, requested = D3D_FEATURE_LEVEL_11_0;
-        auto create = [&]
-        {
-            return D3D11CreateDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                     flags, &requested, 1, D3D11_SDK_VERSION, &device, &level, &immediate);
-        };
-        HRESULT hr = create();
-        if (hr == DXGI_ERROR_SDK_COMPONENT_MISSING)
-        {
-            flags &= ~D3D11_CREATE_DEVICE_DEBUG;
-            hr = create();
-        }
-        check(hr, L"D3D11 feature level 11 device failed");
         ComPtr<IDXGIDevice> dxgi;
         check(device.As(&dxgi), L"DXGI device failed");
         ComPtr<IDXGIAdapter> adapter;
@@ -203,59 +285,127 @@ struct Scene final : Surface
         check(d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_context),
               L"Direct2D device context failed");
         targets();
-        check(device->CreateVertexShader(scene_vs, sizeof(scene_vs), nullptr, &vertex_shader),
-              L"Vertex shader failed");
-        check(device->CreatePixelShader(scene_ps, sizeof(scene_ps), nullptr, &pixel_shader),
-              L"Pixel shader failed");
-        check(device->CreateVertexShader(quad_vs, sizeof(quad_vs), nullptr, &quad_shader),
-              L"Quad shader failed");
-        check(device->CreatePixelShader(blur_ps, sizeof(blur_ps), nullptr, &blur_shader),
-              L"Blur shader failed");
-        check(device->CreatePixelShader(water_ps, sizeof(water_ps), nullptr, &water_shader),
-              L"Water shader failed");
-        D3D11_DEPTH_STENCIL_DESC waterDepth{};
-        waterDepth.DepthEnable = TRUE;
-        waterDepth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-        waterDepth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
-        check(device->CreateDepthStencilState(&waterDepth, &water_depth), L"Water depth state failed");
-        check(device->CreatePixelShader(sky_ps, sizeof(sky_ps), nullptr, &sky_shader), L"Sky shader failed");
-        D3D11_INPUT_ELEMENT_DESC input[] = {{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
-                                             offsetof(ag_vertex, position), D3D11_INPUT_PER_VERTEX_DATA, 0},
-                                            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
-                                             offsetof(ag_vertex, normal), D3D11_INPUT_PER_VERTEX_DATA, 0},
-                                            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
-                                             offsetof(ag_vertex, color), D3D11_INPUT_PER_VERTEX_DATA, 0}};
-        check(device->CreateInputLayout(input, 3, scene_vs, sizeof(scene_vs), &layout),
-              L"Vertex layout failed");
-        D3D11_BUFFER_DESC cb{};
-        cb.ByteWidth = sizeof(SceneConstants);
-        cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        check(device->CreateBuffer(&cb, nullptr, &constants), L"Constant buffer failed");
-        D3D11_RASTERIZER_DESC raster{};
-        raster.FillMode = D3D11_FILL_SOLID;
-        raster.CullMode = D3D11_CULL_NONE;
-        raster.DepthClipEnable = TRUE;
-        check(device->CreateRasterizerState(&raster, &solid), L"Rasterizer failed");
-        raster.FillMode = D3D11_FILL_WIREFRAME;
-        check(device->CreateRasterizerState(&raster, &wire), L"Wire rasterizer failed");
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sd.MaxLOD = D3D11_FLOAT32_MAX;
-        check(device->CreateSamplerState(&sd, &sampler), L"Sampler failed");
-        D3D11_BLEND_DESC bd{};
-        bd.RenderTarget[0].BlendEnable = TRUE;
-        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        check(device->CreateBlendState(&bd, &blend), L"Blend state failed");
-        mesh_dirty = true;
-        for (auto &layer : translucent)
-            layer.dirty = true;
+    }
+    void prepare_mesh()
+    {
+        if (!mesh_dirty)
+            return;
+        ComPtr<ID3D11Buffer> nextVertices, nextIndices;
+        if (!vertices.empty() && !indices.empty())
+        {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = UINT(vertices.size() * sizeof(ag_vertex));
+            desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            D3D11_SUBRESOURCE_DATA data{vertices.data(), 0, 0};
+            check(device->CreateBuffer(&desc, &data, &nextVertices), L"Vertex buffer failed");
+            desc.ByteWidth = UINT(indices.size() * sizeof(uint32_t));
+            desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
+            data.pSysMem = indices.data();
+            check(device->CreateBuffer(&desc, &data, &nextIndices), L"Index buffer failed");
+        }
+        vertex_buffer = std::move(nextVertices);
+        index_buffer = std::move(nextIndices);
+        mesh_dirty = false;
+    }
+    void visibility_targets(UINT w, UINT h)
+    {
+        if (visibility_texture && visibility_width == w && visibility_height == h)
+            return;
+        // Commit the complete replacement only after every allocation succeeds.
+        // An allocation failure leaves the previous cache and scene intact.
+        ComPtr<ID3D11Texture2D> texture, staging, depthTexture;
+        ComPtr<ID3D11RenderTargetView> view;
+        ComPtr<ID3D11DepthStencilView> depthView;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32_UINT;
+        desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        check(device->CreateTexture2D(&desc, nullptr, &texture), L"Visibility ID texture failed");
+        check(device->CreateRenderTargetView(texture.Get(), nullptr, &view), L"Visibility ID target failed");
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(device->CreateTexture2D(&desc, nullptr, &staging), L"Visibility staging texture failed");
+        desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        check(device->CreateTexture2D(&desc, nullptr, &depthTexture), L"Visibility depth texture failed");
+        check(device->CreateDepthStencilView(depthTexture.Get(), nullptr, &depthView),
+              L"Visibility depth target failed");
+        visibility_texture = std::move(texture);
+        visibility_staging = std::move(staging);
+        visibility_view = std::move(view);
+        visibility_depth = std::move(depthView);
+        visibility_width = w;
+        visibility_height = h;
+    }
+    void read_triangle_ids(UINT w, UINT h, uint32_t *output)
+    {
+        device_resources();
+        prepare_mesh();
+        visibility_targets(w, h);
+        SceneConstants cb{};
+        XMStoreFloat4x4(&cb.matrix, view_matrix() * projection_matrix(float(w) / h));
+        immediate->ClearState();
+        struct ClearBindings
+        {
+            ID3D11DeviceContext *context;
+            ~ClearBindings()
+            {
+                context->ClearState();
+            }
+        } clearBindings{immediate.Get()};
+        const float zero[4]{};
+        immediate->ClearRenderTargetView(visibility_view.Get(), zero);
+        immediate->ClearDepthStencilView(visibility_depth.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1,
+                                         0);
+        immediate->OMSetRenderTargets(1, visibility_view.GetAddressOf(), visibility_depth.Get());
+        immediate->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        immediate->OMSetDepthStencilState(nullptr, 0);
+        const D3D11_VIEWPORT viewport{0, 0, float(w), float(h), 0, 1};
+        immediate->RSSetViewports(1, &viewport);
+        immediate->RSSetState(wireframe ? wire.Get() : solid.Get());
+        if (vertex_buffer)
+        {
+            immediate->UpdateSubresource(constants.Get(), 0, nullptr, &cb, 0, 0);
+            immediate->VSSetConstantBuffers(0, 1, constants.GetAddressOf());
+            UINT stride = sizeof(ag_vertex), offset = 0;
+            immediate->IASetVertexBuffers(0, 1, vertex_buffer.GetAddressOf(), &stride, &offset);
+            immediate->IASetIndexBuffer(index_buffer.Get(), DXGI_FORMAT_R32_UINT, 0);
+            immediate->IASetInputLayout(layout.Get());
+            immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            immediate->VSSetShader(vertex_shader.Get(), nullptr, 0);
+            immediate->PSSetShader(visibility_shader.Get(), nullptr, 0);
+            immediate->DrawIndexed(UINT(indices.size()), 0, 0);
+        }
+        immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        immediate->CopyResource(visibility_staging.Get(), visibility_texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        check(immediate->Map(visibility_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped),
+              L"Visibility synchronous readback failed");
+        struct Unmap
+        {
+            ID3D11DeviceContext *context;
+            ID3D11Resource *resource;
+            ~Unmap()
+            {
+                context->Unmap(resource, 0);
+            }
+        } unmap{immediate.Get(), visibility_staging.Get()};
+        const size_t rowBytes = size_t(w) * sizeof(uint32_t);
+        require(mapped.RowPitch >= rowBytes, L"Invalid visibility row pitch", E_FAIL);
+        // No fallible operations remain once output copying starts. D3D may pad
+        // staging rows; public rows are always tightly packed, top to bottom.
+        if (mapped.RowPitch == rowBytes)
+            std::memcpy(output, mapped.pData, rowBytes * h);
+        else
+            for (UINT y = 0; y < h; ++y)
+                std::memcpy(output + size_t(y) * w,
+                            static_cast<const BYTE *>(mapped.pData) + size_t(y) * mapped.RowPitch, rowBytes);
     }
     void paint() override
     {
@@ -277,26 +427,9 @@ struct Scene final : Surface
             std::lock_guard lock(mutex);
             notified = false;
         }
-        if (!device)
+        if (!swap)
             initialize();
-        if (mesh_dirty)
-        {
-            vertex_buffer.Reset();
-            index_buffer.Reset();
-            if (!vertices.empty() && !indices.empty())
-            {
-                D3D11_BUFFER_DESC desc{};
-                desc.ByteWidth = UINT(vertices.size() * sizeof(ag_vertex));
-                desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-                D3D11_SUBRESOURCE_DATA data{vertices.data(), 0, 0};
-                check(device->CreateBuffer(&desc, &data, &vertex_buffer), L"Vertex buffer failed");
-                desc.ByteWidth = UINT(indices.size() * 4);
-                desc.BindFlags = D3D11_BIND_INDEX_BUFFER;
-                data.pSysMem = indices.data();
-                check(device->CreateBuffer(&desc, &data, &index_buffer), L"Index buffer failed");
-            }
-            mesh_dirty = false;
-        }
+        prepare_mesh();
         auto c = context->theme.background;
         for (auto &layer : translucent)
             if (layer.dirty)
@@ -528,6 +661,12 @@ struct Scene final : Surface
         quad_shader.Reset();
         blur_shader.Reset();
         sky_shader.Reset();
+        visibility_shader.Reset();
+        visibility_view.Reset();
+        visibility_depth.Reset();
+        visibility_texture.Reset();
+        visibility_staging.Reset();
+        visibility_width = visibility_height = 0;
         water_shader.Reset();
         water_depth.Reset();
         for (auto &layer : translucent)
@@ -549,6 +688,31 @@ struct Scene final : Surface
 };
 } // namespace ag
 using namespace ag;
+ag_result ag_scene_read_triangle_ids(ag_handle h, uint32_t width, uint32_t height, uint32_t *output,
+                                     uint32_t capacity)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            const uint64_t count = uint64_t(width) * height;
+            require(width && height && width <= AG_SCENE_VISIBILITY_MAX_DIMENSION &&
+                        height <= AG_SCENE_VISIBILITY_MAX_DIMENSION &&
+                        count <= AG_SCENE_VISIBILITY_MAX_PIXELS && output && capacity >= count,
+                    L"Invalid visibility dimensions/output capacity");
+            try
+            {
+                p->read_triangle_ids(width, height, output);
+            }
+            catch (...)
+            {
+                if (p->device && FAILED(p->device->GetDeviceRemovedReason()))
+                    p->reset();
+                throw;
+            }
+        });
+}
 ag_result ag_scene_projection_get(ag_handle h, ag_scene_projection_options *options)
 {
     return api(

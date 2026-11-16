@@ -293,6 +293,10 @@ public sealed unsafe class Scene : Surface
     public void TranslucentMesh(uint layer, ReadOnlySpan<Vertex> vertices, ReadOnlySpan<uint> indices) {
         fixed(Vertex* v=vertices) fixed(uint* i=indices) GraphicsError.Check(Native.ag_scene_translucent_mesh(H,layer,v,(uint)vertices.Length,i,(uint)indices.Length));
     }
+    /// <summary>Synchronous GPU triangle IDs at physical pixel dimensions; call per camera commit, not hover.</summary>
+    public void ReadTriangleIds(uint width, uint height, Span<uint> output) {
+        fixed(uint* p=output) GraphicsError.Check(Native.ag_scene_read_triangle_ids(H,width,height,p,(uint)output.Length));
+    }
     public SceneTranslucentFog GetTranslucentFog(uint layer) { SceneTranslucentFog value;GraphicsError.Check(Native.ag_scene_translucent_fog_get(H,layer,&value));return value; }
     public void SetTranslucentFog(uint layer, SceneTranslucentFog value) => GraphicsError.Check(Native.ag_scene_translucent_fog_set(H,layer,&value));
     public SceneProjection GetProjection() { SceneProjection value;GraphicsError.Check(Native.ag_scene_projection_get(H,&value));return value; }

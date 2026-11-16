@@ -292,4 +292,6 @@ public static unsafe class Native {
  public static extern int ag_scene_translucent_fog_get(GraphicsHandle scene, uint layer, SceneTranslucentFog* options);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
  public static extern int ag_scene_translucent_fog_set(GraphicsHandle scene, uint layer, SceneTranslucentFog* options);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_read_triangle_ids(GraphicsHandle scene, uint width, uint height, uint* output, uint capacity);
 }

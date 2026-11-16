@@ -92,3 +92,10 @@ float4 BlurPS(QuadPixel p) : SV_TARGET
     c += sceneTexture.Sample(sceneSampler, p.uv - float2(0, stepSize.y)) * .15;
     return c;
 }
+
+// No color encoding, lighting, transparency or owner filtering: retain each
+// original index triplet's ordinal even after clipping or degenerate primitives.
+uint VisibilityPS(uint primitive : SV_PrimitiveID) : SV_TARGET
+{
+    return primitive + 1;
+}

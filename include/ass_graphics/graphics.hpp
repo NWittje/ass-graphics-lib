@@ -3,6 +3,7 @@
 #include "scene_lighting.h"
 #include "scene_translucent_fog.h"
 #include "scene_projection.h"
+#include "scene_visibility.h"
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -395,6 +396,13 @@ class Chart : public Surface
 class Scene : public Surface
 {
   public:
+    /// Synchronous GPU ownership image; physical pixels, cached resources, no presentation.
+    void read_triangle_ids(uint32_t width, uint32_t height, std::span<uint32_t> output)
+    {
+        if (output.size() > UINT32_MAX)
+            throw std::length_error("Visibility output capacity exceeds ABI range");
+        check(ag_scene_read_triangle_ids(handle(), width, height, output.data(), uint32_t(output.size())));
+    }
     ag_scene_projection_options projection() const
     {
         ag_scene_projection_options value{};
