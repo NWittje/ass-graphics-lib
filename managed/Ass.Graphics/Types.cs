@@ -258,7 +258,8 @@ public struct RefreshInfo
 [Flags]
 public enum ControlStyle : uint
 {
-    Flat = 1, Selected = 2, Foldout = 4, Expanded = 8, AlignCenter = 16, AlignRight = 32
+    Flat = 1, Selected = 2, Foldout = 4, Expanded = 8, AlignCenter = 16, AlignRight = 32,
+    TextConsole = 64
 }
 
 public enum SceneProjectionMode : uint { Perspective=0, Orthographic=1 }

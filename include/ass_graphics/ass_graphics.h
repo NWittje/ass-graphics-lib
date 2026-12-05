@@ -179,7 +179,9 @@ extern "C"
         AG_STYLE_FOLDOUT = 4,
         AG_STYLE_EXPANDED = 8,
         AG_STYLE_ALIGN_CENTER = 16,
-        AG_STYLE_ALIGN_RIGHT = 32
+        AG_STYLE_ALIGN_RIGHT = 32,
+        /* Text controls only: hide borders/scrollbar chrome; retain native editing and wrap policy. */
+        AG_STYLE_TEXT_CONSOLE = 64
     };
     typedef struct ag_refresh_info
     {

@@ -793,6 +793,20 @@ struct Control final : Object
     {
         POINT position{};
         SendMessageW(hwnd, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&position));
+        if (style_flags & AG_STYLE_TEXT_CONSOLE)
+        {
+            // Hidden bars no longer maintain SCROLLINFO. Rich Edit's character
+            // coordinates remain signed 32-bit even above EM_GETSCROLLPOS's
+            // 16-bit range; the plain-text document starts at the format origin.
+            RECT format{};
+            POINTL origin{};
+            SendMessageW(hwnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&format));
+            SendMessageW(hwnd, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&origin), 0);
+            position.y = std::max(0L, format.top - origin.y);
+            if (!(style_flags & (AG_STYLE_ALIGN_CENTER | AG_STYLE_ALIGN_RIGHT)))
+                position.x = std::max(0L, format.left - origin.x);
+            return position;
+        }
         // EM_GETSCROLLPOS truncates even its LONG fields to 16 bits. Native
         // scroll-bar positions retain the full range for long live readouts.
         SCROLLINFO info{sizeof(info), SIF_POS};
@@ -2492,11 +2506,15 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
         {
             auto p = get<Control>(h, Kind::Control);
             p->ui();
-            require((flags & ~63u) == 0 && (flags & 48u) != 48u, L"Invalid control style flags");
+            require((flags & ~127u) == 0 && (flags & 48u) != 48u, L"Invalid control style flags");
             require(!(flags & 15u) || p->type == AG_BUTTON, L"Flat/foldout styles require a button");
+            require(!(flags & AG_STYLE_TEXT_CONSOLE) || p->text_control(),
+                    L"Text console style requires a native text control");
             if (flags && p->style_flags == flags)
                 return;
             auto style = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
+            const bool console_changed = ((flags ^ p->style_flags) & AG_STYLE_TEXT_CONSOLE) != 0;
+            const auto scroll_position = console_changed ? p->text_scroll_position() : POINT{};
             if (p->type == AG_BUTTON)
             {
                 style = (style & ~LONG_PTR(BS_TYPEMASK | BS_LEFT | BS_RIGHT | BS_CENTER)) |
@@ -2512,7 +2530,10 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
             else if (p->type == AG_EDIT || p->type == AG_NUMERIC || p->type == AG_STATUS ||
                      p->type == AG_MULTILINE_EDIT)
             {
-                p->text_alignment(flags);
+                // A chrome-only change must not temporarily select the document
+                // or alter paragraph formatting (including during native input).
+                if ((flags ^ p->style_flags) & (AG_STYLE_ALIGN_CENTER | AG_STYLE_ALIGN_RIGHT))
+                    p->text_alignment(flags);
 
                 style =
                     (style & ~LONG_PTR(ES_CENTER | ES_RIGHT)) | (flags & AG_STYLE_ALIGN_RIGHT    ? ES_RIGHT
@@ -2522,9 +2543,31 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
             else
                 require(flags == 0, L"Alignment is not supported for this control kind");
             p->style_flags = flags;
+            if (console_changed)
+            {
+                const bool console = (flags & AG_STYLE_TEXT_CONSOLE) != 0;
+                auto ex = GetWindowLongPtrW(p->hwnd, GWL_EXSTYLE);
+                ex = console ? ex & ~LONG_PTR(WS_EX_CLIENTEDGE) : ex | WS_EX_CLIENTEDGE;
+                SetWindowLongPtrW(p->hwnd, GWL_EXSTYLE, ex);
+                // Keep ES_AUTOHSCROLL/ES_AUTOVSCROLL and the creation-time wrap
+                // policy. Only the non-client frame and scrollbar presentation change.
+                style &= ~LONG_PTR(WS_BORDER | WS_HSCROLL | WS_VSCROLL);
+                if (!console)
+                    style |= p->type == AG_STATUS           ? WS_HSCROLL | WS_VSCROLL
+                             : p->type == AG_MULTILINE_EDIT ? WS_VSCROLL
+                                                           : 0;
+            }
             SetWindowLongPtrW(p->hwnd, GWL_STYLE, style);
             SetWindowPos(p->hwnd, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if (console_changed)
+            {
+                const bool console = (flags & AG_STYLE_TEXT_CONSOLE) != 0;
+                SendMessageW(p->hwnd, EM_SHOWSCROLLBAR, SB_HORZ, !console && p->type == AG_STATUS);
+                SendMessageW(p->hwnd, EM_SHOWSCROLLBAR, SB_VERT,
+                             !console && (p->type == AG_STATUS || p->type == AG_MULTILINE_EDIT));
+                SendMessageW(p->hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll_position));
+            }
             InvalidateRect(p->hwnd, nullptr, TRUE);
         });
 }
