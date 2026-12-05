@@ -780,7 +780,7 @@ struct Control final : Object
             cached.swap(pending);
         }
         state = pending_state;
-        status_color();
+        text_color();
         dirty = false;
         KillTimer(hwnd, 1);
         InvalidateRect(hwnd, nullptr, TRUE);
@@ -802,22 +802,23 @@ struct Control final : Object
             position.y = info.nPos;
         return position;
     }
-    void status_color()
+    void text_color()
     {
-        if (type != AG_STATUS)
+        if (!text_control())
             return;
         const auto &theme = context->theme;
-        const auto c = state == 1   ? theme.warning
-                       : state == 2 ? theme.error
-                       : state == 3 ? theme.success
+        const auto c = type == AG_STATUS && state == 1 ? theme.warning
+                       : type == AG_STATUS && state == 2 ? theme.error
+                       : type == AG_STATUS && state == 3 ? theme.success
                                     : theme.foreground;
         CHARFORMAT2W format{};
         format.cbSize = sizeof(format);
         format.dwMask = CFM_COLOR;
         format.crTextColor = RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255));
-        // Rich Edit does not use WM_CTLCOLORSTATIC for its read-only text.
+        // Rich Edit owns text painting. Set an explicit document colour rather
+        // than automatic system text, including for newly typed/replaced text.
         require(SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format)) != 0,
-                L"Status character color failed", E_FAIL);
+                L"Text character color failed", E_FAIL);
     }
     void text_alignment(uint32_t flags)
     {
@@ -1088,17 +1089,21 @@ struct Control final : Object
             }
             else if ((m == WM_CTLCOLOREDIT || m == WM_CTLCOLORSTATIC) &&
                      reinterpret_cast<HWND>(l) == p->hwnd &&
-                     p->type == AG_INDICATOR)
+                     (p->type == AG_LABEL || p->type == AG_INDICATOR || p->type == AG_PANEL))
             {
-                auto &t = p->context->theme;
-                auto c = p->state == 1   ? t.warning
-                         : p->state == 2 ? t.error
-                         : p->state == 3 ? t.success
+                const auto &t = p->context->theme;
+                auto c = p->type == AG_INDICATOR && p->state == 1 ? t.warning
+                         : p->type == AG_INDICATOR && p->state == 2 ? t.error
+                         : p->type == AG_INDICATOR && p->state == 3 ? t.success
                                          : t.foreground;
                 SetTextColor(reinterpret_cast<HDC>(w),
                              RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)));
-                SetBkMode(reinterpret_cast<HDC>(w), TRANSPARENT);
-                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
+                const auto background = RGB(BYTE(t.background.r * 255), BYTE(t.background.g * 255),
+                                            BYTE(t.background.b * 255));
+                SetBkColor(reinterpret_cast<HDC>(w), background);
+                SetDCBrushColor(reinterpret_cast<HDC>(w), background);
+                SetBkMode(reinterpret_cast<HDC>(w), OPAQUE);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
             }
         }
         catch (const Failure &e)
@@ -1448,7 +1453,11 @@ struct Control final : Object
             SendMessageW(hwnd, EM_SETEVENTMASK, 0, ENM_CHANGE);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0,
                          type == AG_STATUS || type == AG_MULTILINE_EDIT ? 1024 * 1024 : 32767);
-            SendMessageW(hwnd, EM_SETBKGNDCOLOR, TRUE, 0);
+            // FALSE selects the supplied colour; TRUE silently selects the
+            // system light surface even when the context uses a dark palette.
+            const auto background = context->theme.background;
+            SendMessageW(hwnd, EM_SETBKGNDCOLOR, FALSE,
+                         RGB(BYTE(background.r * 255), BYTE(background.g * 255), BYTE(background.b * 255)));
             wincheck(SetWindowTextW(hwnd, d.text ? d.text : L""), L"Initial text failed");
         }
         if (type == AG_PANEL)
@@ -1461,7 +1470,7 @@ struct Control final : Object
         // Reuse the later layout rule after B612 supplies native font metrics.
         if (type == AG_CHOICE)
             check(ag_bounds_set(this, layout_bounds), L"Choice initial layout failed");
-        status_color();
+        text_color();
         if (type == AG_SLIDER)
         {
             unit = d.text ? d.text : L"";
