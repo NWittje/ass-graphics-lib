@@ -294,4 +294,10 @@ public static unsafe class Native {
  public static extern int ag_scene_translucent_fog_set(GraphicsHandle scene, uint layer, SceneTranslucentFog* options);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
  public static extern int ag_scene_read_triangle_ids(GraphicsHandle scene, uint width, uint height, uint* output, uint capacity);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_transcript_set(GraphicsHandle control, TranscriptDocument* document);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_transcript_view_get(GraphicsHandle control, TranscriptView* view);
+ [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_transcript_view_set(GraphicsHandle control, TranscriptView* view);
 }

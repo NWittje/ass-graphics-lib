@@ -2,11 +2,13 @@
 #include "refresh.hpp"
 #include "tray_icon.hpp"
 #include "choice_decision.hpp"
+#include <ass_graphics/transcript.h>
 #include <utility>
 #include <charconv>
 #include <shobjidl.h>
 #include <unordered_map>
 #include <richedit.h>
+#include <cstring>
 namespace ag
 {
 const wchar_t *Context::edit_class()
@@ -436,6 +438,41 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     }
     return DefWindowProcW(h, m, w, l);
 }
+struct TranscriptData
+{
+    uint32_t length{};
+    std::vector<uint32_t> breaks, lows;
+    std::vector<ag_transcript_character> characters;
+    std::vector<ag_transcript_paragraph> paragraphs;
+    bool boundary(uint32_t p) const
+    {
+        return p <= length && !std::binary_search(lows.begin(), lows.end(), p) &&
+               (!p || !std::binary_search(breaks.begin(), breaks.end(), p - 1));
+    }
+    LONG native(uint32_t p) const
+    {
+        return LONG(p - uint32_t(std::lower_bound(breaks.begin(), breaks.end(), p) - breaks.begin()));
+    }
+    uint32_t external(LONG p) const
+    {
+        const auto cp = uint32_t(std::clamp(p, 0L, LONG(length - breaks.size())));
+        size_t first = 0, last = breaks.size();
+        while (first < last)
+        {
+            const auto middle = first + (last - first) / 2;
+            if (breaks[middle] - middle < cp) first = middle + 1;
+            else last = middle;
+        }
+        return cp + uint32_t(first);
+    }
+    uint32_t clamp(uint32_t p) const
+    {
+        p = std::min(p, length);
+        return boundary(p) ? p : p - 1;
+    }
+};
+struct Control;
+static LRESULT transcript_font(Control *, HWND, WPARAM, LPARAM);
 struct Control final : Object
 {
     struct ParentDispatcher
@@ -493,6 +530,8 @@ struct Control final : Object
         dispatcher.release();
     }
     uint32_t type, id;
+    std::unique_ptr<TranscriptData> transcript;
+    bool transcript_updating{};
     HWND parent{}, value_label{};
     std::wstring unit;
     uint32_t style_flags{}, event_flags{}, silent_text{}, update_depth{};
@@ -787,7 +826,8 @@ struct Control final : Object
     }
     bool text_control() const
     {
-        return type == AG_EDIT || type == AG_NUMERIC || type == AG_STATUS || type == AG_MULTILINE_EDIT;
+        return type == AG_EDIT || type == AG_NUMERIC || type == AG_STATUS || type == AG_MULTILINE_EDIT ||
+               type == AG_TRANSCRIPT;
     }
     POINT text_scroll_position() const
     {
@@ -1135,6 +1175,8 @@ struct Control final : Object
         auto p = reinterpret_cast<Control *>(data);
         try
         {
+            if (m == WM_SETFONT && p->type == AG_TRANSCRIPT && p->transcript->length && !p->transcript_updating)
+                return transcript_font(p, h, w, l);
             if (m == BM_CLICK && (p->event_flags & AG_CONTROL_NOTIFY_BUTTON_EDGES))
             {
                 p->button_cancel();
@@ -1431,6 +1473,13 @@ struct Control final : Object
             style |= ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL | WS_TABSTOP;
             ex = WS_EX_CLIENTEDGE;
             break;
+        case AG_TRANSCRIPT:
+            cls = context->edit_class();
+            style |= ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP;
+            ex = WS_EX_CLIENTEDGE;
+            require(!d.text || !*d.text, L"Initialize transcripts through ag_transcript_set");
+            transcript = std::make_unique<TranscriptData>();
+            break;
         case AG_SLIDER:
             cls = TRACKBAR_CLASSW;
             style |= TBS_AUTOTICKS | WS_TABSTOP;
@@ -1461,12 +1510,20 @@ struct Control final : Object
         if (text_control())
         {
             // Set the native plain-text contract before any initial content.
-            require(SendMessageW(hwnd, EM_SETTEXTMODE, TM_PLAINTEXT | TM_MULTICODEPAGE | TM_MULTILEVELUNDO,
+            require(SendMessageW(hwnd, EM_SETTEXTMODE,
+                                 (type == AG_TRANSCRIPT ? TM_RICHTEXT : TM_PLAINTEXT) |
+                                     TM_MULTICODEPAGE | TM_MULTILEVELUNDO,
                                  0) == 0,
                     L"Plain-text control initialization failed", E_FAIL);
             SendMessageW(hwnd, EM_SETEVENTMASK, 0, ENM_CHANGE);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0,
+                         type == AG_TRANSCRIPT ? LONG_MAX - 1 :
                          type == AG_STATUS || type == AG_MULTILINE_EDIT ? 1024 * 1024 : 32767);
+            if (type == AG_TRANSCRIPT)
+            {
+                SendMessageW(hwnd, EM_AUTOURLDETECT, FALSE, 0);
+                SendMessageW(hwnd, EM_SETUNDOLIMIT, 0, 0);
+            }
             // FALSE selects the supplied colour; TRUE silently selects the
             // system light surface even when the context uses a dark palette.
             const auto background = context->theme.background;
@@ -1507,6 +1564,7 @@ int panel_scroll_offset(HWND parent) noexcept
 }
 } // namespace ag
 using namespace ag;
+#include "transcript_impl.hpp"
 ag_result ag_window_create(ag_handle c, const wchar_t *title, int32_t w, int32_t h, ag_event_fn cb,
                            void *user, ag_handle *out)
 {
@@ -1719,6 +1777,7 @@ ag_result ag_control_value_set(ag_handle h, double v)
         {
             auto p = get<Control>(h, Kind::Control);
             p->ui();
+            require(p->type != AG_TRANSCRIPT, L"Use ag_transcript_set for transcripts");
             p->set_value(v);
         });
 }
@@ -1729,6 +1788,7 @@ ag_result ag_control_value_get(ag_handle h, double *v)
         {
             auto p = get<Control>(h, Kind::Control);
             p->ui();
+            require(p->type != AG_TRANSCRIPT, L"Transcripts do not have a numeric value");
             require(v, L"Null output");
             *v = p->value();
         });
@@ -1741,6 +1801,7 @@ ag_result ag_control_text_set(ag_handle h, const wchar_t *s)
             auto p = get<Control>(h, Kind::Control);
             p->ui();
             require(s, L"Null text");
+            require(p->type != AG_TRANSCRIPT, L"Use ag_transcript_set for literal formatted transcripts");
             if (p->type == AG_SLIDER)
             {
                 p->unit = s;
@@ -2510,6 +2571,8 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
             require(!(flags & 15u) || p->type == AG_BUTTON, L"Flat/foldout styles require a button");
             require(!(flags & AG_STYLE_TEXT_CONSOLE) || p->text_control(),
                     L"Text console style requires a native text control");
+            require(p->type != AG_TRANSCRIPT || !(flags & 48u),
+                    L"Use transcript paragraph ranges for alignment");
             if (flags && p->style_flags == flags)
                 return;
             auto style = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
@@ -2527,8 +2590,7 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                 style = (style & ~LONG_PTR(SS_TYPEMASK)) | (flags & AG_STYLE_ALIGN_RIGHT    ? SS_RIGHT
                                                             : flags & AG_STYLE_ALIGN_CENTER ? SS_CENTER
                                                                                             : SS_LEFT);
-            else if (p->type == AG_EDIT || p->type == AG_NUMERIC || p->type == AG_STATUS ||
-                     p->type == AG_MULTILINE_EDIT)
+            else if (p->text_control())
             {
                 // A chrome-only change must not temporarily select the document
                 // or alter paragraph formatting (including during native input).
@@ -2554,7 +2616,7 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                 style &= ~LONG_PTR(WS_BORDER | WS_HSCROLL | WS_VSCROLL);
                 if (!console)
                     style |= p->type == AG_STATUS           ? WS_HSCROLL | WS_VSCROLL
-                             : p->type == AG_MULTILINE_EDIT ? WS_VSCROLL
+                             : p->type == AG_MULTILINE_EDIT || p->type == AG_TRANSCRIPT ? WS_VSCROLL
                                                            : 0;
             }
             SetWindowLongPtrW(p->hwnd, GWL_STYLE, style);
@@ -2565,7 +2627,8 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                 const bool console = (flags & AG_STYLE_TEXT_CONSOLE) != 0;
                 SendMessageW(p->hwnd, EM_SHOWSCROLLBAR, SB_HORZ, !console && p->type == AG_STATUS);
                 SendMessageW(p->hwnd, EM_SHOWSCROLLBAR, SB_VERT,
-                             !console && (p->type == AG_STATUS || p->type == AG_MULTILINE_EDIT));
+                             !console && (p->type == AG_STATUS || p->type == AG_MULTILINE_EDIT ||
+                                          p->type == AG_TRANSCRIPT));
                 SendMessageW(p->hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll_position));
             }
             InvalidateRect(p->hwnd, nullptr, TRUE);

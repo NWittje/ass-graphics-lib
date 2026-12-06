@@ -1,10 +1,10 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.15.2 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.16.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 
-The human lifted the update hold on 2026-12-05. Consumers may opt into the latest qualified edition; no automatic consumer migrations or update pushes are initiated. Version 1.15.2 adds opt-in native text console styling, retaining the explicit native foreground/background pairing. The last public release remains 1.12.0.
+The human lifted the update hold on 2026-12-05. Consumers may opt into the latest qualified edition; no automatic consumer migrations or update pushes are initiated. Version 1.16.0 adds an explicit read-only literal Unicode transcript with typed formatting and view anchors, retaining plain text controls and console styling. The last public release remains 1.12.0.
 
 ## Required external B612 files
 

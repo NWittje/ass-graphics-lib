@@ -117,7 +117,8 @@ public enum ControlKind : uint
     Tabs,
     Indicator,
     Choice,
-    MultilineEdit = 12
+    MultilineEdit = 12,
+    Transcript = 13
 }
 public enum EventKind : uint
 {
@@ -260,6 +261,37 @@ public enum ControlStyle : uint
 {
     Flat = 1, Selected = 2, Foldout = 4, Expanded = 8, AlignCenter = 16, AlignRight = 32,
     TextConsole = 64
+}
+[Flags]
+public enum TranscriptFlags : uint { FollowEnd = 1, DeferSelection = 2 }
+[Flags]
+public enum TranscriptCharacterFlags : uint { Italic = 1 }
+[StructLayout(LayoutKind.Sequential)]
+public struct TranscriptCharacter
+{
+    public uint Start, Length;
+    public float SizePoints;
+    public TranscriptCharacterFlags Flags;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct TranscriptParagraph { public uint Start, Length, Alignment, Reserved; }
+[StructLayout(LayoutKind.Sequential)]
+public struct TranscriptView
+{
+    public uint Size, SelectionStart, SelectionEnd, Anchor;
+    public float AnchorOffsetDips;
+    public uint Reserved;
+}
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct TranscriptDocument
+{
+    public uint Size, TextLength;
+    public char* Text;
+    public TranscriptCharacter* Characters;
+    public uint CharacterCount, ParagraphCount;
+    public TranscriptParagraph* Paragraphs;
+    public TranscriptFlags Flags;
+    public uint Reserved;
 }
 
 public enum SceneProjectionMode : uint { Perspective=0, Orthographic=1 }

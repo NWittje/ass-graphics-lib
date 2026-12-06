@@ -164,3 +164,6 @@ EXPORTS
     ag_scene_translucent_fog_get @162
     ag_scene_translucent_fog_set @163
     ag_scene_read_triangle_ids @164
+    ag_transcript_set @165
+    ag_transcript_view_get @166
+    ag_transcript_view_set @167

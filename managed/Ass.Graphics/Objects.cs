@@ -220,6 +220,28 @@ public sealed unsafe class NativeControl : GraphicsObject
     {
         fixed(char *s = text) GraphicsError.Check(Native.ag_status_submit(H, s, (uint)state));
     }
+    /// <summary>UI thread, literal canonical CRLF UTF-16. False means deferred; inputs are not retained.</summary>
+    public bool SetTranscript(ReadOnlySpan<char> text, ReadOnlySpan<TranscriptCharacter> characters = default,
+                              ReadOnlySpan<TranscriptParagraph> paragraphs = default, TranscriptFlags flags = 0)
+    {
+        fixed (char* t = text)
+        fixed (TranscriptCharacter* c = characters)
+        fixed (TranscriptParagraph* p = paragraphs)
+        {
+            TranscriptDocument document = new() { Size = (uint)sizeof(TranscriptDocument), TextLength = (uint)text.Length,
+                Text = t, Characters = c, CharacterCount = (uint)characters.Length, ParagraphCount = (uint)paragraphs.Length,
+                Paragraphs = p, Flags = flags };
+            int result = Native.ag_transcript_set(H, &document);
+            GraphicsError.Check(result);
+            return result == 0;
+        }
+    }
+    public TranscriptView TranscriptView
+    {
+        get { TranscriptView view = new() { Size = (uint)sizeof(TranscriptView) };
+              GraphicsError.Check(Native.ag_transcript_view_get(H, &view)); return view; }
+        set { GraphicsError.Check(Native.ag_transcript_view_set(H, &value)); }
+    }
     public void SetExtent(float height) => GraphicsError.Check(Native.ag_panel_extent(H, height));
     public NativeControl AddTab(string name)
     {
@@ -230,6 +252,7 @@ public sealed unsafe class NativeControl : GraphicsObject
     public void SetEqualTabWidth(bool enabled) => GraphicsError.Check(Native.ag_tab_equal_width(H, enabled ? 1u : 0u));
     /// <summary>Opt-in UI-thread events. Button edges do not renew an application command lease.</summary>
     public void SetEvents(ControlEventFlags flags) => GraphicsError.Check(Native.ag_control_events(H, (uint)flags));
+    public void SetStyle(ControlStyle flags) => GraphicsError.Check(Native.ag_control_style(H, (uint)flags));
 }
 public abstract unsafe class Surface : GraphicsObject
 {

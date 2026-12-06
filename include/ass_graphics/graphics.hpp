@@ -4,10 +4,12 @@
 #include "scene_translucent_fog.h"
 #include "scene_projection.h"
 #include "scene_visibility.h"
+#include "transcript.h"
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 namespace ass::graphics
 {
@@ -195,6 +197,24 @@ class Control : public Object
     {
         check(ag_control_text_set(handle(), s));
     }
+    bool set_transcript(std::wstring_view text, std::span<const ag_transcript_character> characters = {},
+                        std::span<const ag_transcript_paragraph> paragraphs = {}, uint32_t flags = 0)
+    {
+        if (text.size() > 0x7ffffffdu || characters.size() > text.size() || paragraphs.size() > text.size())
+            throw std::length_error("Transcript exceeds native position/range limits");
+        ag_transcript_document document{sizeof(document), uint32_t(text.size()), text.data(), characters.data(),
+            uint32_t(characters.size()), uint32_t(paragraphs.size()), paragraphs.data(), flags, 0};
+        const auto result = ag_transcript_set(handle(), &document);
+        check(result);
+        return result == 0;
+    }
+    ag_transcript_view transcript_view() const
+    {
+        ag_transcript_view view{sizeof(view)};
+        check(ag_transcript_view_get(handle(), &view));
+        return view;
+    }
+    void transcript_view(const ag_transcript_view &view) { check(ag_transcript_view_set(handle(), &view)); }
     std::wstring text() const
     {
         uint32_t count{};
@@ -208,6 +228,7 @@ class Control : public Object
     {
         check(ag_control_enabled(handle(), value));
     }
+    void style(uint32_t flags) { check(ag_control_style(handle(), flags)); }
     ag_point text_extent(float width_dips) const
     {
         ag_point size{};

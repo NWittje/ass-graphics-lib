@@ -119,7 +119,9 @@ extern "C"
         AG_CHOICE,
         /* Editable UTF-16 text; wraps at creation, vertical scrolling only.
            Text/focus notifications are opt-in. Enter policy belongs to the host. */
-        AG_MULTILINE_EDIT = 12
+        AG_MULTILINE_EDIT = 12,
+        /* Read-only literal Unicode with typed formatting; see transcript.h. */
+        AG_TRANSCRIPT = 13
     };
     enum ag_event_kind
     {
