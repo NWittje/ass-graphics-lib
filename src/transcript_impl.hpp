@@ -2,17 +2,16 @@ struct TranscriptPaintGuard
 {
     HWND hwnd;
     LRESULT mask;
-    bool visible;
+    RedrawGuard redraw;
     explicit TranscriptPaintGuard(HWND h) : hwnd(h), mask(SendMessageW(h, EM_GETEVENTMASK, 0, 0)),
-        visible((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0)
+        redraw(h)
     {
         SendMessageW(hwnd, EM_SETEVENTMASK, 0, 0);
-        if (visible) SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
     }
     ~TranscriptPaintGuard()
     {
         SendMessageW(hwnd, EM_SETEVENTMASK, 0, mask);
-        if (visible) SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+        redraw.restore();
         InvalidateRect(hwnd, nullptr, TRUE);
     }
 };
@@ -80,21 +79,37 @@ static void transcript_format(Control *p)
     paragraph.wAlignment = PFA_LEFT;
     require(SendMessageW(p->hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph)) != 0,
             L"Transcript base paragraph formatting failed", E_FAIL);
-    for (uint32_t i = 0; i < d.characters.size(); ++i)
+    // Keep the original semantic recipe (notably explicit versus default size).
+    // Coalesce only its application, without allocating a second run vector.
+    for (size_t i = 0; i < d.characters.size();)
     {
         const auto &run = d.characters[i];
-        select(run.start, run.start + run.length);
         CHARFORMAT2W character{};
         character.cbSize = sizeof(character);
         character.dwMask = CFM_SIZE | CFM_ITALIC;
         character.yHeight = run.size_points == 0 ? format.yHeight : LONG(std::lround(run.size_points * 20.f));
         character.dwEffects = run.flags & AG_TRANSCRIPT_ITALIC ? CFE_ITALIC : 0;
+        uint32_t end = run.start + run.length;
+        ++i;
+        while (i < d.characters.size())
+        {
+            const auto &next = d.characters[i];
+            const LONG height = next.size_points == 0 ? format.yHeight : LONG(std::lround(next.size_points * 20.f));
+            if (next.start != end || height != character.yHeight || next.flags != run.flags)
+                break;
+            end += next.length;
+            ++i;
+        }
+        if (character.yHeight == format.yHeight && !character.dwEffects)
+            continue;
+        select(run.start, end);
         require(SendMessageW(p->hwnd, EM_SETCHARFORMAT, SCF_SELECTION,
                              reinterpret_cast<LPARAM>(&character)) != 0, L"Transcript character formatting failed", E_FAIL);
     }
     for (uint32_t i = 0; i < d.paragraphs.size(); ++i)
     {
         const auto &run = d.paragraphs[i];
+        if (!run.alignment) continue; // Whole-document base is already left.
         auto first = p->transcript->native(run.start);
         CHARRANGE range{first, std::max(first, p->transcript->native(run.start + run.length) - 1)};
         SendMessageW(p->hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));

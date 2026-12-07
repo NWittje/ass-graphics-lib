@@ -4,6 +4,20 @@
 extern "C"
 {
 #endif
+    enum ag_timing_mode { AG_TIMING_LEGACY = 0, AG_TIMING_OFF = 1, AG_TIMING_SAMPLED = 2 };
+    /* UI-thread-only additive ABI1. Default LEGACY/1. OFF/0 allocates and polls
+       no diagnostic GPU queries. SAMPLED/N (N>=2) measures the first and every
+       Nth eligible interval; skipped intervals are not dropped samples. Setting
+       a different valid policy retires pending diagnostics without waiting and
+       clears the sampled snapshot; cumulative sample IDs/drops are preserved.
+       Resize/reset retains the policy and restarts its phase. Rendering and
+       ordered completion submission remain operational in every mode. */
+    typedef struct ag_display_timing_policy
+    {
+        uint32_t size, version, mode, sample_interval;
+    } ag_display_timing_policy;
+    AG_API ag_result ag_display_timing_policy_get(ag_handle display, ag_display_timing_policy *out);
+    AG_API ag_result ag_display_timing_policy_set(ag_handle display, const ag_display_timing_policy *value);
     enum ag_timing_flags
     {
         AG_TIMING_ORDERED_SUBMITTED = 1,
@@ -14,7 +28,7 @@ extern "C"
     };
     /* Additive ABI1. UI-owner-thread, nonblocking DONOTFLUSH collection. GPU and
        render/Present CPU fields describe sample_id, not necessarily the latest call.
-       IDs count queued render intervals, including material-only submissions;
+       IDs count selected render intervals, including material-only submissions;
        ordinary display metrics.frames still counts output compositions.
        ordered_sequence is nonzero only for a new ordered GPU submission in that
        interval; composited_sequence identifies completed ordered colour sampled by

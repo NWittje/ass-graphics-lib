@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.17.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.18.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 
@@ -83,7 +83,7 @@ The installed prefix contains bin/ass_graphics_lib.dll, lib/ass_graphics_lib.lib
 ## Native integration
 
 ~~~cmake
-find_package(AssGraphics 1.17.0 CONFIG REQUIRED)
+find_package(AssGraphics 1.18.0 CONFIG REQUIRED)
 add_executable(MyTool WIN32 main.cpp)
 target_compile_features(MyTool PRIVATE cxx_std_20)
 target_link_libraries(MyTool PRIVATE ass::graphics)
@@ -144,3 +144,5 @@ Scene 1.15.0 adds opt-in directional sunlight, hemispheric fill and camera-dista
 Scene 1.15.0 also adds independent world-XZ radial fog and a world-up procedural sky gradient. Both are disabled by default. See the SDK's docs/scene-environment.md; terrain data, roughness coloring and gradient normals remain caller-owned.
 
 Scene 1.15.0 adds opt-in vertex fog: alpha carries an interpolated fog amount and output becomes opaque only in that mode. This supports deformed surfaces without another vertex stream. See SDK docs/scene-vertex-fog.md.
+
+Version 1.18.0 fixes hidden live-status visibility, chart theme pairs and PNG alpha, and bounded Canvas/Chart/Scene device recovery. Transcript formatting skips redundant native applications while retaining its original literal-text style recipe. The additive timing policy in timing.h/timing.hpp and Timing.cs selects Legacy (default), Off, or first/every-N sampling. Off disables diagnostic timestamp work while preserving required rendering/completion submission; it does not disable basic metrics or ordered admission diagnostics. Managed source imports replace the selected native DLL on every build and publish, including --no-build, independently of timestamps. Use the matching SDK headers, bindings, DLL and symbols; consumers opt in independently.

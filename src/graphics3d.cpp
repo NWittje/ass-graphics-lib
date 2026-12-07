@@ -634,11 +634,6 @@ struct Scene final : Surface
         d2d_context->BeginDraw();
         painter.draw(d2d_context.Get(), overlay);
         HRESULT hr = d2d_context->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET)
-        {
-            reset();
-            return;
-        }
         check(hr, L"3D overlay failed");
         if (!capture_path.empty())
         {
@@ -669,11 +664,6 @@ struct Scene final : Surface
             capture_path.clear();
         }
         hr = swap->Present(1, 0);
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-        {
-            reset();
-            return;
-        }
         check(hr, L"Present failed");
     }
     void resize() override
@@ -752,6 +742,9 @@ struct Scene final : Surface
         sampler.Reset();
         blend.Reset();
         swap.Reset();
+        // A healthy flip chain can remain deferred after Release. Force its
+        // retirement before a future chain is attached to this same HWND.
+        if (immediate) immediate->Flush();
         immediate.Reset();
         device.Reset();
         mesh_dirty = overlay_dirty = scene_targets_dirty = true;
@@ -1341,7 +1334,14 @@ ag_result ag_scene_export_png(ag_handle h, const wchar_t *file)
             try
             {
                 p->paint();
+                p->record_paint(S_OK);
                 require(p->capture_path.empty(), L"Device reset interrupted capture", E_FAIL);
+            }
+            catch (const Failure &e)
+            {
+                p->capture_path.clear();
+                p->record_paint(e.hr);
+                throw;
             }
             catch (...)
             {

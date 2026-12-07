@@ -20,4 +20,16 @@
   <Target Name="ValidateAssGraphicsDeployment" BeforeTargets="PrepareForBuild">
     <Error Condition="!Exists('$(AssGraphicsNativeDll)')" Text="Build/install ASS Graphics first or set AssGraphicsNativeDll to its native x64 DLL." />
   </Target>
+  <!-- Timestamp comparisons are unsafe for restored/cloud SDKs. These targets
+       deliberately have no Inputs/Outputs and never link to the SDK's file. -->
+  <Target Name="CopyAssGraphicsNativeBuild" AfterTargets="CopyFilesToOutputDirectory">
+    <Error Condition="!Exists('$(AssGraphicsNativeDll)')" Text="Selected ASS Graphics native DLL is missing." />
+    <Copy SourceFiles="$(AssGraphicsNativeDll)" DestinationFiles="$(TargetDir)ass_graphics_lib.dll"
+          SkipUnchangedFiles="false" UseHardlinksIfPossible="false" UseSymbolicLinksIfPossible="false" />
+  </Target>
+  <Target Name="CopyAssGraphicsNativePublish" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
+    <Error Condition="!Exists('$(AssGraphicsNativeDll)')" Text="Selected ASS Graphics native DLL is missing." />
+    <Copy SourceFiles="$(AssGraphicsNativeDll)" DestinationFiles="$(PublishDir)ass_graphics_lib.dll"
+          SkipUnchangedFiles="false" UseHardlinksIfPossible="false" UseSymbolicLinksIfPossible="false" />
+  </Target>
 </Project>

@@ -171,3 +171,5 @@ EXPORTS
     ag_scene_frustum_set @169
     ag_scene_guard_get @170
     ag_scene_guard_set @171
+    ag_display_timing_policy_get @172
+    ag_display_timing_policy_set @173

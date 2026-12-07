@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -234,6 +235,23 @@ bool context_request(Object *, LPARAM);
 Snapshot copy_snapshot(Context *, const ag_draw *, uint32_t, const ag_point *, uint32_t, const ag_path_draw *, uint32_t);
 void validate_snapshot(const ag_draw *, uint32_t, const ag_point *, uint32_t, uint32_t path_count=0);
 void save_pixels(Context *, const wchar_t *, UINT, UINT, UINT, const BYTE *, float);
+void save_bitmap(Context *, const wchar_t *, IWICBitmapSource *, float);
+// WM_SETREDRAW(TRUE) adds WS_VISIBLE. Restore only suppression that we own;
+// hidden controls and an outer update scope must remain hidden/suppressed.
+struct RedrawGuard
+{
+    HWND hwnd;
+    bool suppressed;
+    explicit RedrawGuard(HWND h) : hwnd(h), suppressed((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0)
+    {
+        if (suppressed) SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+    }
+    void restore() noexcept
+    {
+        if (std::exchange(suppressed, false)) SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+    }
+    ~RedrawGuard() { restore(); }
+};
 struct Painter
 {
     template <class T> struct Cached
@@ -267,6 +285,17 @@ struct Surface : Object
     std::mutex mutex;
     bool notified{}, dirty{true};
     HRESULT last_result{S_OK};
+    static constexpr UINT_PTR recovery_timer_id = 0xcdf;
+    bool recovery_pending{}, recovery_timer{};
+    unsigned recovery_attempt{};
+    static bool recoverable(HRESULT hr) noexcept
+    {
+        return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+    }
+    bool recovery_visible() const noexcept;
+    void stop_recovery() noexcept;
+    void record_paint(HRESULT) noexcept;
+    void record_nonpaint(HRESULT result) noexcept { if (FAILED(result)) last_result = result; }
     ag_canvas_pointer_fn pointer_callback{};
     void* pointer_user{};
     bool pointer_pressed{};
@@ -301,6 +330,7 @@ struct Surface : Object
     void create(HWND, ag_rect);
     virtual ~Surface()
     {
+        stop_recovery();
         dispose_pointer();
         if (hwnd)
             DestroyWindow(hwnd);

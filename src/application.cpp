@@ -810,12 +810,12 @@ struct Control final : Object
         {
             POINT position{};
             position = text_scroll_position();
-            SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+            RedrawGuard redraw(hwnd);
             SetWindowTextW(hwnd, pending.c_str());
             auto count = DWORD(pending.size());
             SendMessageW(hwnd, EM_SETSEL, std::min(a, count), std::min(b, count));
             SendMessageW(hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&position));
-            SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+            redraw.restore();
             cached.swap(pending);
         }
         state = pending_state;

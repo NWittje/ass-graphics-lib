@@ -9,6 +9,10 @@ void save_pixels(Context *c, const wchar_t *file, UINT w, UINT h, UINT stride, c
     check(c->wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGRA, stride, stride * h,
                                          const_cast<BYTE *>(bytes), &bitmap),
           L"Readback bitmap failed");
+    save_bitmap(c, file, bitmap.Get(), dpi);
+}
+void save_bitmap(Context *c, const wchar_t *file, IWICBitmapSource *bitmap, float dpi)
+{
     ComPtr<IWICStream> stream;
     check(c->wic->CreateStream(&stream), L"Readback stream failed");
     check(stream->InitializeFromFilename(file, GENERIC_WRITE), L"Readback file failed");
@@ -18,8 +22,22 @@ void save_pixels(Context *c, const wchar_t *file, UINT w, UINT h, UINT stride, c
     ComPtr<IWICBitmapFrameEncode> frame;
     check(encoder->CreateNewFrame(&frame, nullptr), L"Readback frame failed");
     check(frame->Initialize(nullptr), L"Readback frame init failed");
+    UINT width{}, height{};
+    check(bitmap->GetSize(&width, &height), L"Readback dimensions failed");
+    check(frame->SetSize(width, height), L"Readback size failed");
     check(frame->SetResolution(dpi, dpi), L"Readback resolution failed");
-    check(frame->WriteSource(bitmap.Get(), nullptr), L"Readback encode failed");
+    WICPixelFormatGUID output = GUID_WICPixelFormat32bppBGRA, input{};
+    check(frame->SetPixelFormat(&output), L"Readback pixel format failed");
+    check(bitmap->GetPixelFormat(&input), L"Readback source format failed");
+    ComPtr<IWICFormatConverter> converter;
+    if (input != output)
+    {
+        check(c->wic->CreateFormatConverter(&converter), L"Readback converter failed");
+        check(converter->Initialize(bitmap, output, WICBitmapDitherTypeNone, nullptr, 0,
+                                    WICBitmapPaletteTypeCustom), L"Readback conversion failed");
+    }
+    check(frame->WriteSource(converter ? static_cast<IWICBitmapSource *>(converter.Get()) : bitmap, nullptr),
+          L"Readback encode failed");
     check(frame->Commit(), L"Readback frame commit failed");
     check(encoder->Commit(), L"Readback commit failed");
 }
@@ -326,6 +344,36 @@ void Surface::begin_pointer(ag_point position)
     }
     catch (...) { detach_pointer_ancestors();pointer_busy=false;throw; }
 }
+bool Surface::recovery_visible() const noexcept
+{
+    RECT r{};
+    return hwnd && IsWindowVisible(hwnd) && !IsIconic(GetAncestor(hwnd, GA_ROOT)) &&
+           GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0;
+}
+void Surface::stop_recovery() noexcept
+{
+    if (recovery_timer && hwnd) KillTimer(hwnd, recovery_timer_id);
+    recovery_timer = false;
+}
+void Surface::record_paint(HRESULT result) noexcept
+{
+    last_result = result;
+    if (SUCCEEDED(result))
+    {
+        stop_recovery(); recovery_pending = false; recovery_attempt = 0;
+    }
+    else if (kind != Kind::Display && recoverable(result))
+    {
+        recovery_pending = true;
+        stop_recovery();
+        if (recovery_visible())
+        {
+            constexpr UINT delays[]{100, 250, 500, 1000};
+            recovery_timer = SetTimer(hwnd, recovery_timer_id, delays[std::min(recovery_attempt, 3u)], nullptr) != 0;
+            recovery_attempt = std::min(recovery_attempt + 1, 3u);
+        }
+    }
+}
 LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
 {
     auto p = reinterpret_cast<Surface *>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -345,7 +393,7 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
             local=canvas_local_point(position.x,position.y,dpi(h));
         }
         if(m==WM_LBUTTONDOWN && inside && IsWindowEnabled(h) && IsWindowVisible(h)){
-            p->last_result=api([&]{p->begin_pointer(local);});return 0;
+            p->record_nonpaint(api([&]{p->begin_pointer(local);}));return 0;
         }
         if(m==WM_LBUTTONUP && p->pointer_pressed){
             p->pointer_last=local;
@@ -363,6 +411,7 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     }
     if (m == WM_NCDESTROY)
     {
+        p->stop_recovery();
         p->cancel_pointer();p->detach_pointer_ancestors();
         SetWindowLongPtrW(h,GWLP_USERDATA,0);
         p->hwnd = nullptr;
@@ -376,10 +425,30 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
-    if(m==WM_TIMER){p->last_result=api([&]{p->timer(UINT_PTR(w));});return 0;}
+    if (m == WM_TIMER)
+    {
+        if (w == recovery_timer_id && p->kind != Kind::Display)
+        {
+            p->stop_recovery();
+            if (p->recovery_pending && p->recovery_visible()) InvalidateRect(h, nullptr, FALSE);
+        }
+        else p->record_nonpaint(api([&]{p->timer(UINT_PTR(w));}));
+        return 0;
+    }
+    if ((m == WM_SHOWWINDOW || m == WM_WINDOWPOSCHANGED) && p->recovery_pending)
+    {
+        if (!p->recovery_visible()) p->stop_recovery();
+        else if (!p->recovery_timer) InvalidateRect(h, nullptr, FALSE);
+    }
     if (m == WM_SIZE)
     {
-        p->last_result = api([&] { p->resize(); });
+        const auto result = api([&] { p->resize(); });
+        if (recoverable(result) && p->kind != Kind::Display)
+        {
+            p->reset();
+            p->record_paint(result);
+        }
+        else p->record_nonpaint(result);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
@@ -387,11 +456,17 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     {
         PAINTSTRUCT ps{};
         BeginPaint(h, &ps);
+        if (p->recovery_pending && (p->recovery_timer || !p->recovery_visible()))
+        {
+            EndPaint(h, &ps);
+            return 0;
+        }
         LARGE_INTEGER start{}, end{}, frequency{};
-        QueryPerformanceFrequency(&frequency);
+        static const LARGE_INTEGER cached_frequency = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
+        frequency = cached_frequency;
         QueryPerformanceCounter(&start);
         auto allocations_before = cpp_allocations;
-        p->last_result = api([&] { p->paint(); });
+        p->record_paint(api([&] { p->paint(); }));
         p->metrics.last_cpp_allocations = cpp_allocations - allocations_before;
         QueryPerformanceCounter(&end);
         p->metrics.last_render_ms = double(end.QuadPart - start.QuadPart) * 1000 / double(frequency.QuadPart);
@@ -425,38 +500,42 @@ struct Canvas final : Surface
     }
     void paint() override
     {
-        rendered_generation=0; // An attempted/failed draw cannot retain readiness.
-        adopt();
-        if (!target)
+        try
         {
-            RECT r{};
-            GetClientRect(hwnd, &r);
-            check(context->d2d->CreateHwndRenderTarget(
-                      D2D1::RenderTargetProperties(),
-                      D2D1::HwndRenderTargetProperties(
-                          hwnd, D2D1::SizeU(std::max(1L, r.right), std::max(1L, r.bottom)),
-                          immediate ? D2D1_PRESENT_OPTIONS_IMMEDIATELY : D2D1_PRESENT_OPTIONS_NONE),
-                      &target),
-                  L"2D target creation failed");
-            target->SetDpi(float(dpi(hwnd)), float(dpi(hwnd)));
-            dirty = true;
+            rendered_generation=0; // An attempted/failed draw cannot retain readiness.
+            adopt();
+            if (!target)
+            {
+                RECT r{};
+                GetClientRect(hwnd, &r);
+                check(context->d2d->CreateHwndRenderTarget(
+                          D2D1::RenderTargetProperties(),
+                          D2D1::HwndRenderTargetProperties(
+                              hwnd, D2D1::SizeU(std::max(1L, r.right), std::max(1L, r.bottom)),
+                              immediate ? D2D1_PRESENT_OPTIONS_IMMEDIATELY : D2D1_PRESENT_OPTIONS_NONE),
+                          &target),
+                      L"2D target creation failed");
+                target->SetDpi(float(dpi(hwnd)), float(dpi(hwnd)));
+                dirty = true;
+            }
+            if (dirty)
+            {
+                painter.prepare(target.Get(), current);
+                dirty = false;
+            }
+            target->BeginDraw();
+            target->Clear(color(context->theme.background));
+            painter.draw(target.Get(), current);
+            HRESULT hr = target->EndDraw();
+            check(hr, L"2D drawing failed");
+            rendered_sequence=current_sequence;rendered_generation=target_generation;++successful_frames;
         }
-        if (dirty)
+        catch (const Failure &e)
         {
-            painter.prepare(target.Get(), current);
-            dirty = false;
+            // Target/resource creation can report loss before EndDraw is reached.
+            if (Surface::recoverable(e.hr)) reset();
+            throw;
         }
-        target->BeginDraw();
-        target->Clear(color(context->theme.background));
-        painter.draw(target.Get(), current);
-        HRESULT hr = target->EndDraw();
-        if (hr == D2DERR_RECREATE_TARGET)
-        {
-            reset();
-            return;
-        }
-        check(hr, L"2D drawing failed");
-        rendered_sequence=current_sequence;rendered_generation=target_generation;++successful_frames;
     }
     void resize() override
     {
@@ -675,6 +754,9 @@ ag_result ag_device_reset(ag_handle h)
             require(o->kind == Kind::Canvas || o->kind == Kind::Chart || o->kind == Kind::Scene || o->kind == Kind::Display,
                     L"Not a drawing surface");
             auto p = static_cast<Surface *>(o);
+            p->stop_recovery();
+            p->recovery_pending = false;
+            p->recovery_attempt = 0;
             p->reset();
             if(p->hwnd)InvalidateRect(p->hwnd, nullptr, FALSE);
         });

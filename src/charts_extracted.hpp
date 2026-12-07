@@ -457,11 +457,11 @@ class D2DStatusGraphRenderer
         return result;
     }
 
-    void Resize(HWND window) noexcept
+    HRESULT Resize(HWND window) noexcept
     {
         if (render_target_ == nullptr)
         {
-            return;
+            return S_OK;
         }
         RECT client{};
         GetClientRect(window, &client);
@@ -469,9 +469,12 @@ class D2DStatusGraphRenderer
             D2D1::SizeU(static_cast<UINT32>(std::max<LONG>(1, client.right - client.left)),
                         static_cast<UINT32>(std::max<LONG>(1, client.bottom - client.top)));
         ag::ComPtr<ID2D1HwndRenderTarget> target;
-        if (SUCCEEDED(render_target_->QueryInterface(IID_PPV_ARGS(&target))))
-            target->Resize(size);
+        auto result = render_target_->QueryInterface(IID_PPV_ARGS(&target));
+        if (FAILED(result)) return result;
+        result = target->Resize(size);
+        if (FAILED(result)) return result;
         render_target_->SetDpi(float(GetDpiForWindow(window)), float(GetDpiForWindow(window)));
+        return S_OK;
     }
 
     bool PanelRect(std::size_t panel_index, D2D1_RECT_F &panel_rect) const noexcept
@@ -612,7 +615,13 @@ class D2DStatusGraphRenderer
 
     HRESULT CreateTargetBrushes()
     {
-        HRESULT result = CreateBrush(D2D1::ColorF(0xFFFFFF), panel_brush_);
+        const auto &theme = context_->theme;
+        auto shade = [&](float amount) {
+            const auto &b = theme.background; const auto &f = theme.foreground;
+            return D2D1::ColorF(b.r + (f.r-b.r)*amount, b.g + (f.g-b.g)*amount,
+                               b.b + (f.b-b.b)*amount, 1);
+        };
+        HRESULT result = CreateBrush(ag::color(theme.background), panel_brush_);
         if (SUCCEEDED(result))
         {
             result = CreateBrush(ag::color(context_->theme.foreground), text_brush_);
@@ -623,11 +632,11 @@ class D2DStatusGraphRenderer
         }
         if (SUCCEEDED(result))
         {
-            result = CreateBrush(D2D1::ColorF(0xE0E0E0), grid_brush_);
+            result = CreateBrush(shade(.18f), grid_brush_);
         }
         if (SUCCEEDED(result))
         {
-            result = CreateBrush(D2D1::ColorF(0x969696), axis_brush_);
+            result = CreateBrush(shade(.45f), axis_brush_);
         }
         if (SUCCEEDED(result))
         {

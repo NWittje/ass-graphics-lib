@@ -379,20 +379,70 @@ struct Display final : Surface
         bool pending{}, recording{};
     };
     std::array<Query, 4> queries;
-    uint32_t query_index{};
+    ag_display_timing_policy timing_policy{sizeof(ag_display_timing_policy), 1, AG_TIMING_LEGACY, 1};
+    uint32_t timing_phase{}, query_index{};
     uint64_t timing_id{}, timing_dropped{};
+#ifdef ASS_TIMING_OBSERVE
+    uint64_t observed_creates{}, observed_query_ops{}, observed_polls{}, observed_flushes{};
+#endif
     ag_display_timing last_timing{sizeof(ag_display_timing), 1};
+    // Submission is a rendering obligation, independent of diagnostic sampling.
+    // The retained context also makes exception unwinding safe before reset().
+    struct WorkSubmission
+    {
+        Display &display;
+        ComPtr<ID3D11DeviceContext> context;
+        bool work{}, presented{};
+        explicit WorkSubmission(Display &d) : display(d), context(d.immediate) {}
+        void submit() noexcept
+        {
+            if (work && !presented)
+            {
+#ifdef ASS_TIMING_OBSERVE
+                ++display.observed_flushes;
+#endif
+                context->Flush();
+            }
+            work = false;
+        }
+        ~WorkSubmission() { submit(); }
+    };
+    void ensure_timing_queries()
+    {
+        if (queries[0].disjoint) return;
+        std::array<Query, 4> next;
+        for (auto &q : next)
+        {
+            D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            check(device->CreateQuery(&d, &q.disjoint), L"GPU timestamp query failed");
+            d.Query = D3D11_QUERY_TIMESTAMP;
+            check(device->CreateQuery(&d, &q.start), L"GPU start query failed");
+            check(device->CreateQuery(&d, &q.source_end), L"GPU source query failed");
+            check(device->CreateQuery(&d, &q.end), L"GPU end query failed");
+        }
+        queries = std::move(next);
+#ifdef ASS_TIMING_OBSERVE
+        observed_creates += 16;
+#endif
+    }
     struct TimingScope
     {
         Display &display;
+        WorkSubmission &submission;
         Query *query{};
         std::chrono::steady_clock::time_point start;
         uint32_t flags{};
         uint64_t ordered_sequence{}, composited_sequence{};
         double present_ms{};
-        bool source_closed{}, gpu_closed{}, finished{}, present_submitted{};
-        TimingScope(Display &d, std::chrono::steady_clock::time_point began) : display(d), start(began)
+        bool source_closed{}, gpu_closed{}, finished{};
+        TimingScope(Display &d, WorkSubmission &work, std::chrono::steady_clock::time_point began)
+            : display(d), submission(work), start(began)
         {
+            if (d.timing_policy.mode == AG_TIMING_OFF) return;
+            const bool selected = d.timing_phase == 0;
+            d.timing_phase = (d.timing_phase + 1) % d.timing_policy.sample_interval;
+            if (!selected) return;
+            d.ensure_timing_queries();
             require(d.timing_id != UINT64_MAX, L"Display timing sequence exhausted", E_FAIL);
             auto id = ++d.timing_id;
             for (uint32_t i = 0; i < d.queries.size(); ++i)
@@ -415,13 +465,21 @@ struct Display final : Surface
             query->record.sample_id = id;
             query->record.device_generation = d.stats.device_recreations;
             query->recording = true;
+#ifdef ASS_TIMING_OBSERVE
+            d.observed_query_ops += 2;
+#endif
             d.immediate->Begin(query->disjoint.Get());
             d.immediate->End(query->start.Get());
         }
         void source_end() noexcept
         {
             if (query && !source_closed)
+            {
+#ifdef ASS_TIMING_OBSERVE
+                ++display.observed_query_ops;
+#endif
                 display.immediate->End(query->source_end.Get());
+            }
             source_closed = true;
         }
         void end_gpu() noexcept
@@ -429,6 +487,9 @@ struct Display final : Surface
             source_end();
             if (query && !gpu_closed)
             {
+#ifdef ASS_TIMING_OBSERVE
+                display.observed_query_ops += 2;
+#endif
                 display.immediate->End(query->end.Get());
                 display.immediate->End(query->disjoint.Get());
             }
@@ -439,10 +500,7 @@ struct Display final : Surface
             if (finished)
                 return;
             end_gpu();
-            // One offscreen/material-only flush submits both rendering and its
-            // timing/event queries. Present submits ordinary window composition.
-            if (!present_submitted && (query || (flags & AG_TIMING_ORDERED_SUBMITTED)))
-                display.immediate->Flush();
+            submission.submit();
             display.stats.cpu_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             if (query)
@@ -553,15 +611,6 @@ struct Display final : Surface
                     i & 2 ? D3D11_TEXTURE_ADDRESS_WRAP : D3D11_TEXTURE_ADDRESS_CLAMP;
                 s.MaxLOD = i & 4 ? D3D11_FLOAT32_MAX : 0;
                 check(device->CreateSamplerState(&s, &samplers[i]), L"Display sampler failed");
-            }
-            for (auto &q : queries)
-            {
-                D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
-                check(device->CreateQuery(&d, &q.disjoint), L"GPU timestamp query failed");
-                d.Query = D3D11_QUERY_TIMESTAMP;
-                check(device->CreateQuery(&d, &q.start), L"GPU start query failed");
-                check(device->CreateQuery(&d, &q.source_end), L"GPU source query failed");
-                check(device->CreateQuery(&d, &q.end), L"GPU end query failed");
             }
             for (auto &p : graph.passes)
             {
@@ -857,6 +906,7 @@ struct Display final : Surface
     }
     void query_collect()
     {
+        if (timing_policy.mode == AG_TIMING_OFF) return;
         for (auto &q : queries)
             if (q.pending)
             {
@@ -864,6 +914,9 @@ struct Display final : Surface
                 UINT64 a{}, source{}, b{};
                 auto read = [&](ID3D11Query *query, void *data, UINT bytes)
                 {
+#ifdef ASS_TIMING_OBSERVE
+                    ++observed_polls;
+#endif
                     auto hr = immediate->GetData(query, data, bytes, D3D11_ASYNC_GETDATA_DONOTFLUSH);
                     check(hr, L"Display timing collection failed");
                     return hr == S_OK;
@@ -934,7 +987,10 @@ struct Display final : Surface
             stats.cpp_allocations = cpp_allocations - allocations;
             return;
         }
-        TimingScope timing(*this, start);
+        WorkSubmission submission(*this);
+        TimingScope timing(*this, submission, start);
+        // Preparation may upload textures, including a partial failed attempt.
+        submission.work = rebuild;
         ensure();
         bool ordered_changed = false;
         if (ordered_opt_in)
@@ -945,6 +1001,7 @@ struct Display final : Surface
                 immediate->ClearRenderTargetView(targets.source.target.Get(), black);
             }
             auto submissions = ordered.stats.submissions;
+            submission.work = submission.work || ordered_ready || source_dirty;
             ordered_changed = ordered.progress(device.Get(), immediate.Get(), drawing.Get(),
                                                targets.source.texture.Get(), vertex.Get(), ordered_ready);
             if (ordered.stats.submissions != submissions)
@@ -972,6 +1029,7 @@ struct Display final : Surface
             stats.cpp_allocations = cpp_allocations - allocations;
             return;
         }
+        submission.work = true;
         clear_bindings();
         if (lookup_dirty)
         {
@@ -1139,7 +1197,7 @@ struct Display final : Surface
         {
             auto before_present = std::chrono::steady_clock::now();
             auto result = swap->Present(0, 0);
-            timing.present_submitted = result == S_OK;
+            submission.presented = result == S_OK;
             timing.present_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before_present)
                     .count();
@@ -1263,6 +1321,7 @@ struct Display final : Surface
         stats.gpu_known = 0;
         stats.gpu_ms = 0;
         last_timing = {sizeof(ag_display_timing), 1};
+        timing_phase = 0;
     }
     void export_png(const wchar_t *path)
     {
@@ -1850,6 +1909,32 @@ ag_result ag_display_timing_get(ag_handle h, ag_display_timing *out)
                 out->cpu_admission_ms = p->ordered.admission_ms;
             }
         });
+}
+ag_result ag_display_timing_policy_get(ag_handle h, ag_display_timing_policy *out)
+{
+    return api([&] { descriptor(out); *out = display(h)->timing_policy; });
+}
+ag_result ag_display_timing_policy_set(ag_handle h, const ag_display_timing_policy *value)
+{
+    return api([&] {
+        descriptor(value);
+        require((value->mode == AG_TIMING_LEGACY && value->sample_interval == 1) ||
+                (value->mode == AG_TIMING_OFF && value->sample_interval == 0) ||
+                (value->mode == AG_TIMING_SAMPLED && value->sample_interval >= 2),
+                L"Invalid display timing policy");
+        auto p = display(h);
+        require(!p->render_active, L"Timing policy change during render", HRESULT_FROM_WIN32(ERROR_BUSY));
+        if (p->timing_policy.mode == value->mode && p->timing_policy.sample_interval == value->sample_interval)
+            return;
+        // Release pending diagnostics without polling/waiting. Ordered completion
+        // queries belong to the renderer and are deliberately untouched.
+        for (auto &q : p->queries) q = {};
+        p->query_index = p->timing_phase = 0;
+        p->last_timing = {sizeof(ag_display_timing), 1};
+        p->stats.gpu_known = 0;
+        p->stats.gpu_ms = 0;
+        p->timing_policy = *value;
+    });
 }
 ag_result ag_display_capabilities(ag_handle h, ag_display_caps *out)
 {

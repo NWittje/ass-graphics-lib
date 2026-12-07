@@ -86,11 +86,13 @@ struct Chart final : Surface
     void paint() override
     {
         adopt();
-        check(renderer.Render(hwnd, panels.data(), panels.size()), L"Chart rendering failed");
+        const auto result = renderer.Render(hwnd, panels.data(), panels.size());
+        if (Surface::recoverable(result)) reset();
+        check(result, L"Chart rendering failed");
     }
     void resize() override
     {
-        renderer.Resize(hwnd);
+        check(renderer.Resize(hwnd), L"Chart resize failed");
     }
     void reset() override
     {
@@ -138,13 +140,7 @@ ag_result ag_chart_export_png(ag_handle h, const wchar_t *file, uint32_t w, uint
             check(renderer.UseTarget(target.Get()), L"Chart export target failed");
             check(renderer.Render(nullptr, p->panels.data(), p->panels.size()),
                   L"Chart export drawing failed");
-            ComPtr<IWICBitmapLock> lock;
-            check(bitmap->Lock(nullptr, WICBitmapLockRead, &lock), L"Chart bitmap lock failed");
-            UINT stride{}, size{};
-            BYTE *data{};
-            check(lock->GetStride(&stride), L"Chart stride failed");
-            check(lock->GetDataPointer(&size, &data), L"Chart pixels failed");
-            save_pixels(c, file, w, height, stride, data, dpi);
+            save_bitmap(c, file, bitmap.Get(), dpi);
         });
 }
 ag_result ag_chart_submit(ag_handle h, const ag_chart_panel *panels, uint32_t n, const ag_series *series,
