@@ -1,10 +1,10 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.16.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.17.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 
-The human lifted the update hold on 2026-12-05. Consumers may opt into the latest qualified edition; no automatic consumer migrations or update pushes are initiated. Version 1.16.0 adds an explicit read-only literal Unicode transcript with typed formatting and view anchors, retaining plain text controls and console styling. The last public release remains 1.12.0.
+The human lifted the update hold on 2026-12-05. Consumers may opt into qualified editions; no automatic consumer migrations or update pushes are initiated. Version 1.17.0 adds asymmetric Scene perspective and internal blur guards while retaining monitor-sized child windows and swap chains. Existing literal transcripts and plain controls remain available. The last public release remains 1.12.0.
 
 ## Required external B612 files
 
@@ -36,6 +36,7 @@ The shared preparation folder uses the exact empty marker place_norm_and_b612_he
 | Solid engineering 3D | Scene: Direct3D11 mesh/camera/depth, wireframe, lighting, blur and shared Direct2D overlays |
 | Cached hover/ownership image | Scene GPU triangle-ID readback: current opaque mesh, physical pixels, one bulk synchronous read per camera commit |
 | Projection comparisons and 3D labels | Scene projection options: perspective/orthographic, viewport-derived span, bulk client-DIP projection and linear camera depth |
+| Continuous multi-monitor 3D | Scene frustum: visible camera-space slopes per monitor; internal scene/depth guard and cropped blur; one child/swap chain per caller-owned monitor window |
 | Water and translucent reference walls | Scene: four bounded mesh slots, fixed color/opacity, terrain depth, optional horizontal Fresnel and independent vertex-weight fog/fade |
 | Ordered mask-dependent vector paint | Display stencil scenes: two independent byte masks, retained GPU path meshes, opaque paint and complete reset replay |
 | Stateful integer pixel materials | OrderedDisplay: explicit FL11.1/ROV, copied trusted programs/records, retained path coverage, two integer planes and one resolve |
@@ -82,7 +83,7 @@ The installed prefix contains bin/ass_graphics_lib.dll, lib/ass_graphics_lib.lib
 ## Native integration
 
 ~~~cmake
-find_package(AssGraphics 1.4.7 CONFIG REQUIRED)
+find_package(AssGraphics 1.17.0 CONFIG REQUIRED)
 add_executable(MyTool WIN32 main.cpp)
 target_compile_features(MyTool PRIVATE cxx_std_20)
 target_link_libraries(MyTool PRIVATE ass::graphics)

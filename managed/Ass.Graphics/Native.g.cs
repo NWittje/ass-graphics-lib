@@ -284,6 +284,14 @@ public static unsafe class Native {
  public static extern int ag_scene_translucent_clear(GraphicsHandle scene, uint layer);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
  public static extern int ag_scene_projection_get(GraphicsHandle scene, SceneProjection* options);
+ [DllImport("ass_graphics_lib",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_frustum_get(GraphicsHandle scene, SceneFrustum* options);
+ [DllImport("ass_graphics_lib",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_frustum_set(GraphicsHandle scene, SceneFrustum* options);
+ [DllImport("ass_graphics_lib",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_guard_get(GraphicsHandle scene, SceneGuard* options);
+ [DllImport("ass_graphics_lib",ExactSpelling=true,CallingConvention=CallingConvention.Cdecl)]
+ public static extern int ag_scene_guard_set(GraphicsHandle scene, SceneGuard* options);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]
  public static extern int ag_scene_projection_set(GraphicsHandle scene, SceneProjection* options);
  [DllImport("ass_graphics_lib", ExactSpelling=true, CallingConvention=CallingConvention.Cdecl)]

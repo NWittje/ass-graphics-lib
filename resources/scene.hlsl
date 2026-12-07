@@ -8,6 +8,8 @@ cbuffer SceneConstants : register(b0)
     float4 skyHorizon, skyZenith, skyRight, skyUp, skyForward;
     float4 vertexFogColor;
     float4 waterColor, waterParams, waterFog;
+    float4 skySlopes; // left/right/bottom/top camera-space slopes (mode2)
+    float4 blurCrop; // source offset XY, source visible span XY
 };
 struct Vertex { float3 position : POSITION; float3 normal : NORMAL; float4 color : COLOR; };
 struct Pixel { float4 position : SV_POSITION; float3 normal : NORMAL; float4 color : COLOR; float3 world : TEXCOORD0; };
@@ -52,7 +54,7 @@ float4 ScenePS(Pixel p) : SV_TARGET
 struct QuadPixel { float4 position : SV_POSITION; float2 uv : TEXCOORD; };
 float4 WaterPS(Pixel p) : SV_TARGET
 {
-    float3 delta = skyForward.w != 0 ? -skyForward.xyz : eyeFogStart.xyz-p.world;
+    float3 delta = skyForward.w == 1 ? -skyForward.xyz : eyeFogStart.xyz-p.world;
     float cosine=saturate(abs(delta.y)*rsqrt(max(dot(delta,delta),1e-12)));
     float grazing=1-cosine;float squared=grazing*grazing;
     float alpha=waterColor.w+(1-waterColor.w)*waterParams.x*squared*squared*grazing;
@@ -76,8 +78,11 @@ QuadPixel QuadVS(uint id : SV_VertexID)
 Texture2D sceneTexture : register(t0);
 float4 SkyPS(QuadPixel p) : SV_TARGET
 {
-    float3 ray = skyForward.w != 0 ? skyForward.xyz : normalize(skyForward.xyz + skyRight.xyz * ((p.uv.x * 2 - 1) * skyRight.w)
+    float3 ray = skyForward.w == 1 ? skyForward.xyz : normalize(skyForward.xyz + skyRight.xyz * ((p.uv.x * 2 - 1) * skyRight.w)
                            + skyUp.xyz * ((1 - p.uv.y * 2) * skyUp.w));
+    if (skyForward.w == 2)
+        ray = normalize(skyForward.xyz + skyRight.xyz * lerp(skySlopes.x, skySlopes.y, p.uv.x)
+                                      + skyUp.xyz * lerp(skySlopes.w, skySlopes.z, p.uv.y));
     return float4(lerp(skyHorizon.rgb, skyZenith.rgb, saturate(ray.y)), 1);
 }
 SamplerState sceneSampler : register(s0);
@@ -85,11 +90,12 @@ float4 BlurPS(QuadPixel p) : SV_TARGET
 {
     // Five taps; radius zero is unblurred. UI overlays are drawn afterward.
     float2 stepSize = options.xy * options.z;
-    float4 c = sceneTexture.Sample(sceneSampler, p.uv) * .4;
-    c += sceneTexture.Sample(sceneSampler, p.uv + float2(stepSize.x, 0)) * .15;
-    c += sceneTexture.Sample(sceneSampler, p.uv - float2(stepSize.x, 0)) * .15;
-    c += sceneTexture.Sample(sceneSampler, p.uv + float2(0, stepSize.y)) * .15;
-    c += sceneTexture.Sample(sceneSampler, p.uv - float2(0, stepSize.y)) * .15;
+    float2 uv = blurCrop.xy + p.uv * blurCrop.zw;
+    float4 c = sceneTexture.Sample(sceneSampler, uv) * .4;
+    c += sceneTexture.Sample(sceneSampler, uv + float2(stepSize.x, 0)) * .15;
+    c += sceneTexture.Sample(sceneSampler, uv - float2(stepSize.x, 0)) * .15;
+    c += sceneTexture.Sample(sceneSampler, uv + float2(0, stepSize.y)) * .15;
+    c += sceneTexture.Sample(sceneSampler, uv - float2(0, stepSize.y)) * .15;
     return c;
 }
 

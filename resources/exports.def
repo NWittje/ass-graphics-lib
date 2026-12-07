@@ -167,3 +167,7 @@ EXPORTS
     ag_transcript_set @165
     ag_transcript_view_get @166
     ag_transcript_view_set @167
+    ag_scene_frustum_get @168
+    ag_scene_frustum_set @169
+    ag_scene_guard_get @170
+    ag_scene_guard_set @171

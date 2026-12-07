@@ -434,6 +434,26 @@ class Scene : public Surface
     {
         check(ag_scene_projection_set(handle(), &value));
     }
+    ag_scene_frustum_options frustum() const
+    {
+        ag_scene_frustum_options value{};
+        check(ag_scene_frustum_get(handle(), &value));
+        return value;
+    }
+    void frustum(const ag_scene_frustum_options &value)
+    {
+        check(ag_scene_frustum_set(handle(), &value));
+    }
+    ag_scene_guard_options guard() const
+    {
+        ag_scene_guard_options value{};
+        check(ag_scene_guard_get(handle(), &value));
+        return value;
+    }
+    void guard(const ag_scene_guard_options &value)
+    {
+        check(ag_scene_guard_set(handle(), &value));
+    }
     void project(std::span<const ag_vec3> points, std::span<ag_scene_projected_point> output) const
     {
         if (points.size() > 65536 || output.size() != points.size())

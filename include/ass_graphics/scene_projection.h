@@ -34,6 +34,38 @@ extern "C"
     } ag_scene_projected_point;
     AG_API ag_result ag_scene_projection_set(ag_handle scene, const ag_scene_projection_options *options);
     AG_API ag_result ag_scene_projection_get(ag_handle scene, ag_scene_projection_options *options);
+    /* Optional asymmetric perspective, in camera-space slopes x/z and y/z.
+       Size24, enabled0/1; finite ordered edges within [-1e6,1e6], each span
+       >=1e-6, including while disabled. Default disabled, edges -1,1,-1,1.
+       Enabled requires PERSPECTIVE; disable before selecting ORTHOGRAPHIC.
+       Camera eye/target/up/near/far still apply; fov_y remains valid but is
+       ignored while enabled. Edges define the VISIBLE child surface, independent
+       of its aspect, so callers update them after resizing. Internal guards are
+       expanded by the library; do not expand these visible edges for the guard.
+       Shared by mesh, sky, translucent layers, CPU projection and ID readback.
+       UI thread; retained across reset/resize; invalid requests change no state.
+       Get writes the complete descriptor. No caller buffer is retained. */
+    typedef struct ag_scene_frustum_options
+    {
+        uint32_t size, enabled;
+        float left, right, bottom, top;
+    } ag_scene_frustum_options;
+    AG_API ag_result ag_scene_frustum_set(ag_handle scene, const ag_scene_frustum_options *options);
+    AG_API ag_result ag_scene_frustum_get(ag_handle scene, ag_scene_frustum_options *options);
+    /* Internal scene/depth overscan, cropped to the unchanged child/swap-chain
+       size by the blur pass, before unblurred Direct2D overlays. Size16; pixels
+       0..64 physical pixels on EACH edge; reserved0. Default0 preserves legacy
+       behavior. For seam-safe five-tap blur use pixels >= ceil(blur_pixels).
+       Frustum/CPU projection/visibility/overlay/PNG coordinates remain visible-
+       surface coordinates. Supports all projection modes. UI thread; reset and
+       resize retain state. Allocation happens on render; target failures remain
+       visible via existing diagnostics. Internal extents must fit D3D11 limits. */
+    typedef struct ag_scene_guard_options
+    {
+        uint32_t size, pixels, reserved[2];
+    } ag_scene_guard_options;
+    AG_API ag_result ag_scene_guard_set(ag_handle scene, const ag_scene_guard_options *options);
+    AG_API ag_result ag_scene_guard_get(ag_handle scene, ag_scene_guard_options *options);
     /* Bulk CPU projection for labels/picking; uses the same current view/projection
        as rendering, without creating a device or reading GPU depth. Output x/y are
        Scene-client-local DIPs (+Y down). Depth is dot(world-eye,normalize(target-eye))

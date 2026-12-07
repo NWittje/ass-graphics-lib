@@ -295,6 +295,15 @@ public unsafe struct TranscriptDocument
 }
 
 public enum SceneProjectionMode : uint { Perspective=0, Orthographic=1 }
+[StructLayout(LayoutKind.Sequential)]
+public struct SceneFrustum {
+    public uint Size, Enabled;
+    public float Left, Right, Bottom, Top;
+}
+[StructLayout(LayoutKind.Sequential)]
+public struct SceneGuard {
+    public uint Size, Pixels, Reserved0, Reserved1;
+}
 [Flags]
 public enum SceneProjectFlags : uint { Valid=1, InDepth=2, Visible=4 }
 [StructLayout(LayoutKind.Sequential)]

@@ -40,8 +40,11 @@ struct SceneConstants
     XMFLOAT4 sky_horizon, sky_zenith, sky_right, sky_up, sky_forward;
     XMFLOAT4 vertex_fog_color;
     XMFLOAT4 water_color, water_params, water_fog;
+    XMFLOAT4 sky_slopes, blur_crop;
 };
-static_assert(sizeof(SceneConstants) == 368);
+static_assert(sizeof(SceneConstants) == 400);
+static_assert(sizeof(ag_scene_frustum_options) == 24);
+static_assert(sizeof(ag_scene_guard_options) == 16);
 static_assert(sizeof(ag_scene_translucent_fog_options) == 24);
 static_assert(sizeof(ag_scene_projection_options) == 16);
 static_assert(sizeof(ag_scene_projected_point) == 16);
@@ -51,6 +54,22 @@ static_assert(sizeof(ag_scene_sky_options) == 40);
 static_assert(sizeof(ag_scene_radial_fog_options) == 40);
 static_assert(sizeof(ag_vertex) == 40);
 static_assert(sizeof(ag_scene_lighting_options) == 104);
+// Dimensionless slopes avoid multiplying the edges by a possibly tiny near
+// distance. Double intermediates avoid overflow in otherwise representable
+// coefficients. Reuse this check before either retained input can be changed.
+static XMMATRIX frustum_matrix(const ag_scene_frustum_options &f, const ag_camera &c)
+{
+    const double dx = double(f.right) - f.left, dy = double(f.top) - f.bottom;
+    const float xs = float(2 / dx), ys = float(2 / dy);
+    const float xo = float(-(double(f.right) + f.left) / dx);
+    const float yo = float(-(double(f.top) + f.bottom) / dy);
+    const double zs = double(c.far_z) / (double(c.far_z) - c.near_z);
+    const float z = float(zs), offset = float(-double(c.near_z) * zs);
+    require(finite(xs) && finite(ys) && finite(xo) && finite(yo) && finite(z) && finite(offset) && xs > 0 &&
+                ys > 0 && z > 0 && offset < 0,
+            L"Unrepresentable perspective frustum");
+    return XMMatrixSet(xs, 0, 0, 0, 0, ys, 0, 0, xo, yo, z, 1, 0, 0, offset, 0);
+}
 // Each bounded slot owns its CPU snapshot and device resources. Only the owning
 // UI thread mutates these; reset discards GPU resources and retains CPU state.
 struct TranslucentLayer
@@ -77,6 +96,9 @@ struct Scene final : Surface
         sizeof(ag_scene_radial_fog_options), 0, 0, 0, 0, 100, {1, 1, 1, 1}};
     ag_scene_projection_options projection_settings{sizeof(ag_scene_projection_options), AG_SCENE_PERSPECTIVE,
                                                     10, 0};
+    ag_scene_frustum_options frustum{sizeof(ag_scene_frustum_options), 0, -1, 1, -1, 1};
+    ag_scene_guard_options guard{sizeof(ag_scene_guard_options), 0, {0, 0}};
+    bool scene_targets_dirty{true};
     ag_camera camera{{0, 1.5f, -4}, {0, 0, 0}, {0, 1, 0}, .85f, .01f, 1000};
     ag_scene_sky_options sky_settings{sizeof(ag_scene_sky_options), 0, {1, 1, 1, 1}, {.25f, .5f, .9f, 1}};
     std::vector<ag_vertex> vertices;
@@ -109,7 +131,7 @@ struct Scene final : Surface
     ComPtr<ID2D1DeviceContext> d2d_context;
     ComPtr<ID2D1Bitmap1> d2d_target;
     Painter painter;
-    UINT width{}, height{};
+    UINT width{}, height{}, scene_width{}, scene_height{};
     std::wstring capture_path;
     Scene(Context *c, bool w) : Surface(Kind::Scene, c), warp(w), painter(c) {}
     XMMATRIX view_matrix() const
@@ -119,6 +141,8 @@ struct Scene final : Surface
     }
     XMMATRIX projection_matrix(float aspect) const
     {
+        if (frustum.enabled)
+            return frustum_matrix(frustum, camera);
         if (projection_settings.mode == AG_SCENE_ORTHOGRAPHIC)
         {
             // Explicit LH coefficients avoid DirectXMath's debug-only 1e-5
@@ -132,28 +156,55 @@ struct Scene final : Surface
         }
         return XMMatrixPerspectiveFovLH(camera.fov_y, aspect, camera.near_z, camera.far_z);
     }
-    void targets()
+    XMMATRIX guarded_projection() const
     {
-        ComPtr<ID3D11Texture2D> back;
-        check(swap->GetBuffer(0, IID_PPV_ARGS(&back)), L"Swap buffer failed");
-        check(device->CreateRenderTargetView(back.Get(), nullptr, &back_view), L"Back target failed");
+        auto visible = projection_matrix(float(width) / height);
+        if (!guard.pixels)
+            return visible;
+        // Expanding raster extent while scaling clip XY preserves visible pixel
+        // centers exactly. W/depth remain unchanged for perspective AND ortho.
+        return visible * XMMatrixScaling(float(width) / scene_width, float(height) / scene_height, 1);
+    }
+    void scene_targets()
+    {
+        const UINT w = width + 2 * guard.pixels, h = height + 2 * guard.pixels;
+        require(w <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && h <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                L"Guarded scene exceeds D3D11 texture dimensions");
         D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = width;
-        desc.Height = height;
+        desc.Width = w;
+        desc.Height = h;
         desc.MipLevels = desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11RenderTargetView> view;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11DepthStencilView> depth_view;
         check(device->CreateTexture2D(&desc, nullptr, &texture), L"Scene texture failed");
-        check(device->CreateRenderTargetView(texture.Get(), nullptr, &scene_view), L"Scene target failed");
-        check(device->CreateShaderResourceView(texture.Get(), nullptr, &scene_srv),
-              L"Scene sampling view failed");
+        check(device->CreateRenderTargetView(texture.Get(), nullptr, &view), L"Scene target failed");
+        check(device->CreateShaderResourceView(texture.Get(), nullptr, &srv), L"Scene sampling view failed");
         texture.Reset();
         desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
         check(device->CreateTexture2D(&desc, nullptr, &texture), L"Depth texture failed");
-        check(device->CreateDepthStencilView(texture.Get(), nullptr, &depth), L"Depth view failed");
+        check(device->CreateDepthStencilView(texture.Get(), nullptr, &depth_view), L"Depth view failed");
+        // Replace only the internal targets; guard changes never resize or replace
+        // the presented HWND/swap chain, and failed allocations retain old targets.
+        immediate->OMSetRenderTargets(0, nullptr, nullptr);
+        scene_view = std::move(view);
+        scene_srv = std::move(srv);
+        depth = std::move(depth_view);
+        scene_width = w;
+        scene_height = h;
+        scene_targets_dirty = false;
+    }
+    void targets()
+    {
+        ComPtr<ID3D11Texture2D> back;
+        check(swap->GetBuffer(0, IID_PPV_ARGS(&back)), L"Swap buffer failed");
+        check(device->CreateRenderTargetView(back.Get(), nullptr, &back_view), L"Back target failed");
+        scene_targets();
         ComPtr<IDXGISurface> surface;
         check(back.As(&surface), L"DXGI surface failed");
         auto props =
@@ -429,6 +480,8 @@ struct Scene final : Surface
         }
         if (!swap)
             initialize();
+        if (scene_targets_dirty)
+            scene_targets();
         prepare_mesh();
         auto c = context->theme.background;
         for (auto &layer : translucent)
@@ -453,15 +506,17 @@ struct Scene final : Surface
         float clear[] = {c.r, c.g, c.b, c.a};
         immediate->ClearRenderTargetView(scene_view.Get(), clear);
         immediate->ClearDepthStencilView(depth.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0);
-        D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
+        D3D11_VIEWPORT viewport{0, 0, float(scene_width), float(scene_height), 0, 1};
         immediate->RSSetViewports(1, &viewport);
         immediate->RSSetState(wireframe ? wire.Get() : solid.Get());
         immediate->OMSetRenderTargets(1, scene_view.GetAddressOf(), depth.Get());
         immediate->OMSetBlendState(blend.Get(), nullptr, 0xffffffff);
         auto load = [](ag_vec3 v) { return XMVectorSet(v.x, v.y, v.z, 0); };
         SceneConstants cb{};
-        XMStoreFloat4x4(&cb.matrix, view_matrix() * projection_matrix(float(width) / height));
-        cb.options = {1.f / width, 1.f / height, blur, 0};
+        XMStoreFloat4x4(&cb.matrix, view_matrix() * guarded_projection());
+        cb.options = {1.f / scene_width, 1.f / scene_height, blur, 0};
+        cb.blur_crop = {float(guard.pixels) / scene_width, float(guard.pixels) / scene_height,
+                        float(width) / scene_width, float(height) / scene_height};
         const auto &l = lighting;
         const auto direction = XMVector3Normalize(load(l.sun_direction));
         XMStoreFloat4(&cb.sun_direction_enabled, direction);
@@ -490,6 +545,19 @@ struct Scene final : Surface
         XMStoreFloat4(&cb.sky_up, up);
         cb.sky_up.w = std::tan(camera.fov_y * .5f);
         cb.sky_right.w = cb.sky_up.w * float(width) / height;
+        // Keep the existing perspective/orthographic branches unchanged. Mode2
+        // affects sky rays only; water still distinguishes parallel vs eye rays.
+        if (frustum.enabled || (guard.pixels && projection_settings.mode == AG_SCENE_PERSPECTIVE))
+        {
+            cb.sky_forward.w = 2;
+            const float left = frustum.enabled ? frustum.left : -cb.sky_right.w;
+            const float right_edge = frustum.enabled ? frustum.right : cb.sky_right.w;
+            const float bottom = frustum.enabled ? frustum.bottom : -cb.sky_up.w;
+            const float top = frustum.enabled ? frustum.top : cb.sky_up.w;
+            const float gx = (right_edge - left) * (float(guard.pixels) / width);
+            const float gy = (top - bottom) * (float(guard.pixels) / height);
+            cb.sky_slopes = {left - gx, right_edge + gx, bottom - gy, top + gy};
+        }
         immediate->UpdateSubresource(constants.Get(), 0, nullptr, &cb, 0, 0);
         immediate->VSSetConstantBuffers(0, 1, constants.GetAddressOf());
         immediate->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
@@ -544,6 +612,9 @@ struct Scene final : Surface
                 immediate->OMSetRenderTargets(1, back_view.GetAddressOf(), nullptr);
             }
         immediate->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        viewport.Width = float(width);
+        viewport.Height = float(height);
+        immediate->RSSetViewports(1, &viewport);
         immediate->RSSetState(solid.Get());
         immediate->IASetInputLayout(nullptr);
         immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -635,6 +706,7 @@ struct Scene final : Surface
         scene_view.Reset();
         scene_srv.Reset();
         depth.Reset();
+        scene_targets_dirty = true;
         check(swap->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), L"3D resize failed");
         targets();
     }
@@ -682,7 +754,7 @@ struct Scene final : Surface
         swap.Reset();
         immediate.Reset();
         device.Reset();
-        mesh_dirty = overlay_dirty = true;
+        mesh_dirty = overlay_dirty = scene_targets_dirty = true;
         ++metrics.device_recreations;
     }
 };
@@ -724,6 +796,71 @@ ag_result ag_scene_projection_get(ag_handle h, ag_scene_projection_options *opti
             *options = p->projection_settings;
         });
 }
+ag_result ag_scene_guard_get(ag_handle h, ag_scene_guard_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options, L"Null guard descriptor");
+            *options = p->guard;
+        });
+}
+ag_result ag_scene_guard_set(ag_handle h, const ag_scene_guard_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options && options->size == sizeof(*options) && options->pixels <= 64 &&
+                        !options->reserved[0] && !options->reserved[1],
+                    L"Invalid scene guard descriptor");
+            if (p->guard.pixels == options->pixels)
+                return;
+            p->guard = *options;
+            p->scene_targets_dirty = true;
+            std::lock_guard lock(p->mutex);
+            p->schedule_locked();
+        });
+}
+ag_result ag_scene_frustum_get(ag_handle h, ag_scene_frustum_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options, L"Null frustum descriptor");
+            *options = p->frustum;
+        });
+}
+ag_result ag_scene_frustum_set(ag_handle h, const ag_scene_frustum_options *options)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Scene>(h, Kind::Scene);
+            p->ui();
+            require(options && options->size == sizeof(*options) && options->enabled <= 1,
+                    L"Invalid frustum descriptor");
+            for (auto edge : {options->left, options->right, options->bottom, options->top})
+                require(finite(edge) && std::abs(edge) <= 1e6f, L"Invalid frustum edge");
+            require(double(options->right) - options->left >= 1e-6 &&
+                        double(options->top) - options->bottom >= 1e-6,
+                    L"Unordered or too narrow frustum");
+            if (options->enabled)
+            {
+                require(p->projection_settings.mode == AG_SCENE_PERSPECTIVE,
+                        L"Disable orthographic projection before enabling a frustum");
+                (void)frustum_matrix(*options, p->camera);
+            }
+            p->frustum = *options;
+            std::lock_guard lock(p->mutex);
+            p->schedule_locked();
+        });
+}
 ag_result ag_scene_projection_set(ag_handle h, const ag_scene_projection_options *options)
 {
     return api(
@@ -737,6 +874,8 @@ ag_result ag_scene_projection_set(ag_handle h, const ag_scene_projection_options
                     L"Invalid projection descriptor");
             if (options->mode == AG_SCENE_ORTHOGRAPHIC)
             {
+                require(!p->frustum.enabled,
+                        L"Disable the perspective frustum before selecting orthographic");
                 const float range = 1.f / (p->camera.far_z - p->camera.near_z);
                 require(finite(range) && finite(p->camera.near_z * range),
                         L"Unrepresentable orthographic clip range");
@@ -1147,6 +1286,8 @@ ag_result ag_scene_camera(ag_handle h, const ag_camera *c)
                 require(finite(range) && finite(c->near_z * range),
                         L"Unrepresentable orthographic clip range");
             }
+            if (p->frustum.enabled)
+                (void)frustum_matrix(p->frustum, *c);
             p->camera = *c;
             std::lock_guard lock(p->mutex);
             p->schedule_locked();
