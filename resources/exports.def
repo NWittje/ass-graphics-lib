@@ -173,3 +173,15 @@ EXPORTS
     ag_scene_guard_set @171
     ag_display_timing_policy_get @172
     ag_display_timing_policy_set @173
+    ag_d3d11_monitors @174
+    ag_d3d11_device_create @175
+    ag_d3d11_device_for_monitor @176
+    ag_d3d11_device_native @177
+    ag_d3d11_device_reset @178
+    ag_d3d11_surface_create @179
+    ag_d3d11_surface_begin @180
+    ag_d3d11_surface_end @181
+    ag_d3d11_surface_present @182
+    ag_d3d11_surface_info_get @183
+    ag_d3d11_surface_reset @184
+    ag_d3d11_surface_export_png @185

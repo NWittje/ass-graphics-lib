@@ -1,10 +1,10 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.18.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.19.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 
-The human lifted the update hold on 2026-12-05. Consumers may opt into qualified editions; no automatic consumer migrations or update pushes are initiated. Version 1.17.0 adds asymmetric Scene perspective and internal blur guards while retaining monitor-sized child windows and swap chains. Existing literal transcripts and plain controls remain available. The last public release remains 1.12.0.
+The human lifted the update hold on 2026-12-05. Consumers may opt into qualified editions; no automatic consumer migrations or update pushes are initiated. Version 1.17.0 adds asymmetric Scene perspective and internal blur guards while retaining monitor-sized child windows and swap chains. Existing literal transcripts and plain controls remain available. Version 1.19.0 adds explicit native D3D11 surface interop with owning-adapter pooling and caller-controlled grouped presentation. Both Debug and Release builds are verified. Downloadable SDKs are under [GitHub releases](https://github.com/NWittje/ass-graphics-lib/releases).
 
 ## Required external B612 files
 
@@ -36,7 +36,8 @@ The shared preparation folder uses the exact empty marker place_norm_and_b612_he
 | Solid engineering 3D | Scene: Direct3D11 mesh/camera/depth, wireframe, lighting, blur and shared Direct2D overlays |
 | Cached hover/ownership image | Scene GPU triangle-ID readback: current opaque mesh, physical pixels, one bulk synchronous read per camera commit |
 | Projection comparisons and 3D labels | Scene projection options: perspective/orthographic, viewport-derived span, bulk client-DIP projection and linear camera depth |
-| Continuous multi-monitor 3D | Scene frustum: visible camera-space slopes per monitor; internal scene/depth guard and cropped blur; one child/swap chain per caller-owned monitor window |
+| Continuous multi-monitor 3D with caller shaders | `D3D11Device` / `D3D11Surface`: owning-adapter devices shared by LUID, caller-owned HWNDs, exact client-sized RGBA/DISCARD or BGRA/flip buffers, internal guards and explicit grouped Present; see `d3d11_surface.h` |
+| Simple asymmetric Scene views | Scene frustum: visible camera-space slopes per monitor; internal scene/depth guard and cropped blur; one child/swap chain per caller-owned monitor window |
 | Water and translucent reference walls | Scene: four bounded mesh slots, fixed color/opacity, terrain depth, optional horizontal Fresnel and independent vertex-weight fog/fade |
 | Ordered mask-dependent vector paint | Display stencil scenes: two independent byte masks, retained GPU path meshes, opaque paint and complete reset replay |
 | Stateful integer pixel materials | OrderedDisplay: explicit FL11.1/ROV, copied trusted programs/records, retained path coverage, two integer planes and one resolve |
@@ -146,3 +147,39 @@ Scene 1.15.0 also adds independent world-XZ radial fog and a world-up procedural
 Scene 1.15.0 adds opt-in vertex fog: alpha carries an interpolated fog amount and output becomes opaque only in that mode. This supports deformed surfaces without another vertex stream. See SDK docs/scene-vertex-fog.md.
 
 Version 1.18.0 fixes hidden live-status visibility, chart theme pairs and PNG alpha, and bounded Canvas/Chart/Scene device recovery. Transcript formatting skips redundant native applications while retaining its original literal-text style recipe. The additive timing policy in timing.h/timing.hpp and Timing.cs selects Legacy (default), Off, or first/every-N sampling. Off disables diagnostic timestamp work while preserving required rendering/completion submission; it does not disable basic metrics or ordered admission diagnostics. Managed source imports replace the selected native DLL on every build and publish, including --no-build, independently of timestamps. Use the matching SDK headers, bindings, DLL and symbols; consumers opt in independently.
+
+
+## Native D3D11 integration (1.19 / ABI1)
+
+Include `ass_graphics/d3d11_surface.hpp` for C++ RAII or `d3d11_surface.h` for C.
+Use `d3d11_monitors(context)` / `ag_d3d11_monitors` for physical desktop rectangles
+and owning adapter IDs. `D3D11Device(context, monitor)` shares its device/immediate
+context with other same-adapter owners in the Context. Attach `D3D11Surface` to an
+existing per-monitor-aware HWND; the application keeps ownership of that HWND.
+
+Cache precompiled domain shaders and geometry per native device ID/generation.
+Begin a frame, bind/render using its borrowed targets, and commit/end it. Internal
+scene/depth targets include the requested physical-pixel guard; output/swap buffers
+remain exactly client-sized. The frame supplies guard texel size and visible crop.
+The caller expands its camera projection and runs its original material/blur code.
+No domain renderer or runtime shader compiler is substituted. Defaults are windowed
+RGBA8/one-buffer/DISCARD; BGRA8/two-buffer/flip is an explicit alternative.
+
+Draw all views from one application snapshot, then present secondaries at interval0
+and one primary at interval1. The raw lane has no automatic paint/render timer or
+Present. Positive occlusion results remain visible; device reset invalidates all
+view targets and requires rebuilding the caller's bucket for the new generation.
+Target resize/reset retains the device. Dispose frames/views/resources on the UI
+thread before their Context; host/controller lifetime, layered alpha, fade, triggers
+and simulator behavior remain application-owned.
+
+Private-desktop hardware/WARP qualification covers negative/offset/unequal synthetic
+panoramas, exact 13-tap caller blur, seam guard bands (maximum channel difference
+2/255 versus continuous reference), actual3840x2160/1920x1080 client-sized buffers,
+shared same-adapter identities, explicit group Present, layered top-level/child
+hosts, resize/reset/minimize/disposal and installed C/C++/C# callers. Warmed raw-frame
+loops allocate no ordinary module C++ storage or managed frame-wrapper objects in
+the measured checks. Windows10, physical device removal, a second hardware adapter,
+visible scanout/fade and optical/IDP acceptance remain unverified. No hardware frame
+lock or general speedup is claimed. SDK docs/api.md, scene-projection.md and
+deployment.md contain the complete ownership, projection and qualification contract.

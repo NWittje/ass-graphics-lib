@@ -118,9 +118,10 @@ enum class Kind
     Scene,
     Settings,
     Path,
-    Display, DisplayCandidate, OrderedProgram, OrderedImage
+    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface
 };
 struct Context;
+struct D3D11Gpu;
 struct Object
 {
     Kind kind;
@@ -146,6 +147,7 @@ struct Object
 struct Context final : Object
 {
     uint32_t children{};
+    std::vector<std::weak_ptr<D3D11Gpu>> d3d11_devices;
     bool com_initialized{};
     ag_theme theme{};
     ComPtr<ID2D1Factory1> d2d;

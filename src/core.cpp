@@ -316,6 +316,7 @@ ag_result ag_bounds_set(ag_handle h, ag_rect r)
         {
             auto p = object(h);
             p->ui();
+            require(p->kind != Kind::D3D11Surface, L"Resize the caller-owned D3D11 host HWND directly");
             require(IsWindow(p->hwnd) && finite(r.left) && finite(r.top) && finite(r.right) &&
                         finite(r.bottom) && r.right >= r.left && r.bottom >= r.top,
                     L"Invalid bounds");
