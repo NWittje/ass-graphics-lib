@@ -1642,6 +1642,7 @@ ag_result ag_window_run(ag_handle h, int32_t *exit)
                         }
                 if (message.hwnd && !IsWindow(message.hwnd))
                     return IsWindow(p->hwnd) != FALSE;
+                if(canvas_interaction_route(message)) return IsWindow(p->hwnd)!=FALSE;
                 const HWND root = message.hwnd ? GetAncestor(message.hwnd, GA_ROOT) : nullptr;
                 const bool library_window = root && GetPropW(root, window_property);
                 if(library_window && message.message==WM_KEYDOWN){auto target=static_cast<Window *>(GetPropW(root,window_property));if(!target->dialog_owner && IsWindowEnabled(root)){uint32_t modifiers=(GetKeyState(VK_SHIFT)<0?1:0)|(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?4:0);for(auto &shortcut:target->shortcuts)if(shortcut.key==message.wParam && shortcut.modifiers==modifiers){if(!(message.lParam & (LPARAM(1)<<30)) && target->callback)target->callback(target->user,shortcut.id,AG_SHORTCUT,0);return IsWindow(p->hwnd)!=FALSE;}}}

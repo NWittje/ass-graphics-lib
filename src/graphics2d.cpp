@@ -358,6 +358,8 @@ void Surface::stop_recovery() noexcept
 void Surface::record_paint(HRESULT result) noexcept
 {
     last_result = result;
+    if(FAILED(result))interaction_cancel(7);
+    interaction_notify();
     if (SUCCEEDED(result))
     {
         stop_recovery(); recovery_pending = false; recovery_attempt = 0;
@@ -385,6 +387,8 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     }
     if (!p)
         return DefWindowProcW(h, m, w, l);
+    LRESULT interactionResult{};
+    if(p->interaction_message(m,w,l,interactionResult))return interactionResult;
     if(p->pointer_callback){
         POINT position{};RECT client{};bool inside=false;ag_point local{};
         if (m==WM_LBUTTONDOWN || m==WM_LBUTTONUP || m==WM_MOUSEMOVE) {
@@ -423,6 +427,7 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     if (m == submit_message)
     {
         InvalidateRect(h, nullptr, FALSE);
+        p->interaction_notify();
         return 0;
     }
     if (m == WM_TIMER)
@@ -485,7 +490,7 @@ struct Canvas final : Surface
     Painter painter;
     uint64_t current_sequence{}, rendered_sequence{}, target_generation{1}, rendered_generation{}, successful_frames{};
     Canvas(Context *c) : Surface(Kind::Canvas, c), painter(c) {}
-    ~Canvas() override { dispose_pointer(); }
+    ~Canvas() override { interaction_dispose(); dispose_pointer(); }
     void adopt()
     {
         std::lock_guard lock(mutex);
@@ -540,6 +545,8 @@ struct Canvas final : Surface
     void resize() override
     {
         ++target_generation;rendered_generation=0;
+        interaction_cancel(7);
+        interaction_notify();
         if (target)
         {
             RECT r{};
@@ -552,6 +559,8 @@ struct Canvas final : Surface
     void reset() override
     {
         ++target_generation;rendered_generation=0;
+        interaction_cancel(7);
+        interaction_notify();
         painter.reset();
         target.Reset();
         dirty = true;
@@ -650,7 +659,7 @@ ag_result ag_canvas_input(ag_handle h,ag_canvas_pointer_fn callback,void* user)
     return api([&]{auto p=get<Canvas>(h,Kind::Canvas);p->ui();
         require(!p->callback_active(),L"Input registration is busy",HRESULT_FROM_WIN32(ERROR_BUSY));
         require(IsWindow(p->hwnd),L"Canvas window no longer exists");
-        p->pointer_busy=true;p->cancel_pointer();p->pointer_callback=callback;p->pointer_user=user;p->pointer_busy=false;});
+        p->interaction_cancel(8);p->interaction_dispose();p->pointer_busy=true;p->cancel_pointer();p->pointer_callback=callback;p->pointer_user=user;p->pointer_busy=false;});
 }
 ag_result ag_canvas_state(ag_handle h,ag_canvas_render_state* state)
 {

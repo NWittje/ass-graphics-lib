@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.19.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.20.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 
@@ -183,3 +183,21 @@ the measured checks. Windows10, physical device removal, a second hardware adapt
 visible scanout/fade and optical/IDP acceptance remain unverified. No hardware frame
 lock or general speedup is claimed. SDK docs/api.md, scene-projection.md and
 deployment.md contain the complete ownership, projection and qualification contract.
+
+
+## Canvas editing input (1.20 / ABI1)
+
+canvas_interaction.h / Canvas::interaction opts a canvas into hover, captured left/
+right drags, raw signed partial wheel and configurable gesture keys. Window::run
+routes wheel at the pointer while sibling edits retain focus. One registration owns
+the gesture; leave/loss/resize/target failure cancels exactly once. Optional coalesced
+FRAME events carry current snapshot/target readiness for a final pending preview,
+without polling or an idle timer. Canvas::cancel_interaction covers domain/view
+replacement. The application owns hit testing, zoom/pan, geometry, snapping and undo.
+Legacy Canvas::input remains available. See SDK docs/canvas-input.md for the complete
+C/C++ API, callback lifetime and authored-message/physical-input qualification limits.
+
+Both clean configurations pass38 background test groups, including180 authored
+interaction and61 legacy Canvas checks, with installed C/C++/C# compatibility. The
+input fixture uses an inactive private desktop at144 DPI; physical mouse/mixed-DPI
+and Windows10 remain unverified. SDKs include complete contracts and producer proofs.

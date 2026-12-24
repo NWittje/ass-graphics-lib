@@ -281,6 +281,9 @@ struct Painter
     void prepare(ID2D1RenderTarget *, const Snapshot &);
     void draw(ID2D1RenderTarget *, const Snapshot &);
 };
+struct CanvasInteraction;
+bool canvas_interaction_route(MSG &) noexcept;
+bool canvas_interaction_blocks_destroy(Object *) noexcept;
 struct Surface : Object
 {
     ag_metrics metrics{};
@@ -298,6 +301,12 @@ struct Surface : Object
     void stop_recovery() noexcept;
     void record_paint(HRESULT) noexcept;
     void record_nonpaint(HRESULT result) noexcept { if (FAILED(result)) last_result = result; }
+    std::shared_ptr<CanvasInteraction> interaction;
+    uint64_t interaction_sequence{},interaction_serial{};
+    bool interaction_message(UINT,WPARAM,LPARAM,LRESULT&) noexcept;
+    void interaction_dispose() noexcept;
+    void interaction_cancel(uint32_t) noexcept;
+    void interaction_notify() noexcept;
     ag_canvas_pointer_fn pointer_callback{};
     void* pointer_user{};
     bool pointer_pressed{};
@@ -333,6 +342,7 @@ struct Surface : Object
     virtual ~Surface()
     {
         stop_recovery();
+        interaction_dispose();
         dispose_pointer();
         if (hwnd)
             DestroyWindow(hwnd);

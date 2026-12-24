@@ -183,6 +183,7 @@ ag_result ag_destroy(ag_handle h)
                 return;
             auto *p = object(h);
             p->ui();
+            require(!canvas_interaction_blocks_destroy(p), L"Cannot destroy an active canvas callback owner", HRESULT_FROM_WIN32(ERROR_BUSY));
             require(!p->callback_active(), L"Cannot destroy a source during its callback or input teardown",
                     HRESULT_FROM_WIN32(ERROR_BUSY));
             if (p->kind == Kind::Context)
@@ -201,6 +202,7 @@ ag_result ag_release(ag_handle h)
             auto p = object(h);
             if (p->thread == GetCurrentThreadId() || p->kind == Kind::Settings)
             {
+                require(!canvas_interaction_blocks_destroy(p), L"Cannot release an active canvas callback owner", HRESULT_FROM_WIN32(ERROR_BUSY));
                 require(!p->callback_active(), L"Cannot release a source during its callback or input teardown",
                         HRESULT_FROM_WIN32(ERROR_BUSY));
                 if (p->kind == Kind::Context)

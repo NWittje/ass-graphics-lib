@@ -1,4 +1,5 @@
 #pragma once
+#include "canvas_interaction.h"
 #include "ass_graphics.h"
 #include "scene_lighting.h"
 #include "scene_translucent_fog.h"
@@ -367,6 +368,12 @@ class Canvas : public Surface
     {
         check(ag_canvas_input(handle(), callback, user));
     }
+    void interaction(ag_canvas_interaction_fn callback,void *user=nullptr,uint32_t flags=AG_CANVAS_NOTIFY_FRAME,uint32_t cycle_key=9,uint32_t flip_key=0x46)
+    {
+        ag_canvas_interaction_desc desc{sizeof(desc),1,flags,cycle_key,flip_key,0,callback,user};
+        check(ag_canvas_interaction_set(handle(),callback?&desc:nullptr));
+    }
+    void cancel_interaction(){check(ag_canvas_interaction_cancel(handle()));}
     ag_canvas_render_state render_state() const
     {
         ag_canvas_render_state state{};

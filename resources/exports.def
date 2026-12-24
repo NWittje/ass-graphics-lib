@@ -185,3 +185,5 @@ EXPORTS
     ag_d3d11_surface_info_get @183
     ag_d3d11_surface_reset @184
     ag_d3d11_surface_export_png @185
+    ag_canvas_interaction_set @186
+    ag_canvas_interaction_cancel @187
