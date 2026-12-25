@@ -41,13 +41,14 @@ class Object
     {
         ag_handle handle{};
         std::shared_ptr<State> context;
+        std::shared_ptr<State> dependency;
         ~State()
         {
             ag_destroy(handle);
         }
     };
     std::shared_ptr<State> state_;
-    void own(ag_handle h, const Object *context = nullptr)
+    void own(ag_handle h, const Object *context = nullptr, const Object *dependency = nullptr)
     {
         try
         {
@@ -62,6 +63,8 @@ class Object
         state_->handle = h;
         if (context)
             state_->context = context->state_;
+        if (dependency)
+            state_->dependency = dependency->state_;
     }
 
   public:
@@ -116,6 +119,8 @@ class Context : public Object
 /// wrapper.
 class Window : public Object
 {
+  protected:
+    Window() = default;
   public:
     Window(Context &c, const wchar_t *title, int w = 1000, int h = 700, ag_event_fn callback = nullptr,
            void *user = nullptr)

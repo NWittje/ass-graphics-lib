@@ -187,3 +187,10 @@ EXPORTS
     ag_d3d11_surface_export_png @185
     ag_canvas_interaction_set @186
     ag_canvas_interaction_cancel @187
+    ag_ui_wake_bind @188
+    ag_ui_wake_signal @189
+    ag_ui_wake_unbind @190
+    ag_ui_modeless_create @191
+    ag_ui_list_create @192
+    ag_ui_list_bind @193
+    ag_ui_list_selection @194

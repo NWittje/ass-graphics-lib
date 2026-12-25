@@ -1,0 +1,749 @@
+#include "internal.hpp"
+#include "ass_graphics/ui.h"
+#include <windowsx.h>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace ag
+{
+namespace
+{
+constexpr UINT wake_message = WM_APP + 0x3b0;
+constexpr wchar_t list_property[] = L"ASS.Graphics.List.1";
+HWND owner_root(HWND child)
+{
+    auto root = GetAncestor(child, GA_ROOT);
+    while (auto owner = GetWindow(root, GW_OWNER))
+        root = GetAncestor(owner, GA_ROOT);
+    return root;
+}
+struct Wake
+{
+    std::mutex mutex;
+    HWND hwnd{};
+    DWORD thread{};
+    uint64_t id{};
+    ag_ui_wake_fn callback{};
+    void *user{};
+    bool posted{}, dispatching{};
+};
+std::mutex wake_mutex;
+std::unordered_map<uint64_t, std::shared_ptr<Wake>> wakes;
+uint64_t next_wake{};
+thread_local Object *dispatch_source{};
+struct Dispatch
+{
+    Object *previous;
+    explicit Dispatch(Object *source) : previous(dispatch_source)
+    {
+        dispatch_source = source;
+    }
+    ~Dispatch()
+    {
+        dispatch_source = previous;
+    }
+};
+std::shared_ptr<Wake> find_wake(uint64_t token)
+{
+    std::lock_guard lock(wake_mutex);
+    auto i = wakes.find(token);
+    require(i != wakes.end(), L"Wake binding retired", HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+    return i->second;
+}
+struct Row
+{
+    uint64_t id;
+    std::wstring primary, secondary, accessible;
+    uint32_t state;
+};
+struct List final : Object
+{
+    uint64_t id{}, generation{}, hover{}, selected{}, press{}, press_generation{}, pending_cancel{};
+    ag_ui_list_fn callback{};
+    void *user{};
+    std::vector<Row> rows;
+    float row_height{};
+    uint32_t flags{};
+    HWND parent{};
+    std::vector<HWND> ancestors;
+    bool busy{}, binding{}, dragging{}, ending{}, double_click{};
+    POINT down{};
+    DWORD down_time{};
+    uint64_t last_down{}, last_generation{};
+    POINT last_point{};
+    DWORD last_time{};
+    List(Context *c) : Object(Kind::UiList, c) {}
+    ~List()
+    {
+        callback = nullptr;
+        cancel();
+        if (IsWindow(hwnd))
+            DestroyWindow(hwnd);
+        for (auto h : ancestors)
+            if (IsWindow(h))
+                RemoveWindowSubclass(h, parent_proc, reinterpret_cast<UINT_PTR>(this));
+    }
+    bool callback_active() const override
+    {
+        return busy || ending;
+    }
+    uint64_t at(int index) const
+    {
+        return index >= 0 && size_t(index) < rows.size() ? rows[index].id : 0;
+    }
+    int index(uint64_t value) const
+    {
+        auto i = std::find_if(rows.begin(), rows.end(), [&](const Row &r) { return r.id == value; });
+        return i == rows.end() ? -1 : int(i - rows.begin());
+    }
+    void sync_selection()
+    {
+        const auto value = at(int(SendMessageW(hwnd, LB_GETCURSEL, 0, 0)));
+        if (value != selected)
+        {
+            selected = value;
+            emit(AG_UI_LIST_SELECTED, value);
+        }
+    }
+    void emit(uint32_t event_kind, uint64_t row = 0, uint64_t before = 0)
+    {
+        if (!callback || busy || binding)
+            return;
+        ag_ui_list_event e{sizeof(e), 1, event_kind, 0, id, generation, row, before};
+        Dispatch scope(this);
+        busy = true;
+        try
+        {
+            callback(user, &e);
+        }
+        catch (...)
+        {
+            busy = false;
+            throw;
+        }
+        busy = false;
+        if (pending_cancel)
+        {
+            const auto cancelled = std::exchange(pending_cancel, 0);
+            emit(AG_UI_LIST_DRAG_CANCELLED, cancelled);
+        }
+    }
+    uint64_t hit(POINT p) const
+    {
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        if (!PtInRect(&r, p))
+            return 0;
+        const auto result = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(p.x, p.y));
+        if (HIWORD(result))
+            return 0;
+        const auto item = LOWORD(result);
+        RECT item_rect{};
+        if (SendMessageW(hwnd, LB_GETITEMRECT, item, reinterpret_cast<LPARAM>(&item_rect)) == LB_ERR ||
+            !PtInRect(&item_rect, p))
+            return 0;
+        return at(item);
+    }
+    void hover_point(POINT p)
+    {
+        const auto value = hit(p);
+        if (value != hover)
+        {
+            hover = value;
+            emit(AG_UI_LIST_HOVER, value);
+        }
+    }
+    void hover_current()
+    {
+        POINT p{};
+        GetCursorPos(&p);
+        if (WindowFromPoint(p) != hwnd)
+        {
+            if (hover)
+            {
+                hover = 0;
+                emit(AG_UI_LIST_HOVER);
+            }
+            return;
+        }
+        ScreenToClient(hwnd, &p);
+        hover_point(p);
+    }
+    void cancel()
+    {
+        if (ending)
+            return;
+        const auto old = press;
+        const bool notify = dragging;
+        if (old || notify)
+            last_down = 0;
+        press = 0;
+        dragging = false;
+        ending = true;
+        if (GetCapture() == hwnd)
+            ReleaseCapture();
+        if (notify)
+        {
+            if (busy)
+                pending_cancel = old;
+            else
+                emit(AG_UI_LIST_DRAG_CANCELLED, old);
+        }
+        ending = false;
+    }
+    void draw(const DRAWITEMSTRUCT &d)
+    {
+        if (d.itemID >= rows.size())
+            return;
+        const auto &r = rows[d.itemID];
+        const auto &t = context->theme;
+        const bool chosen = (d.itemState & ODS_SELECTED) != 0;
+        auto bg = t.background;
+        if (chosen)
+            bg = {(bg.r * 3 + t.accent.r) / 4, (bg.g * 3 + t.accent.g) / 4, (bg.b * 3 + t.accent.b) / 4, 1};
+        const auto fg = chosen         ? t.foreground
+                        : r.state == 1 ? t.muted
+                        : r.state == 2 ? t.warning
+                        : r.state == 3 ? t.error
+                                       : t.foreground;
+        auto rgb = [](ag_color c) { return RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)); };
+        SetDCBrushColor(d.hDC, rgb(bg));
+        FillRect(d.hDC, &d.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        const int saved = SaveDC(d.hDC);
+        SetBkMode(d.hDC, TRANSPARENT);
+        SetTextColor(d.hDC, rgb(fg));
+        SelectObject(d.hDC, context->font(0, false, dpi(hwnd)));
+        RECT area = d.rcItem;
+        area.left += MulDiv(7, dpi(hwnd), 96);
+        area.right -= MulDiv(7, dpi(hwnd), 96);
+        if (r.secondary.empty())
+            DrawTextW(d.hDC, r.primary.c_str(), -1, &area,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        else
+        {
+            RECT first = area;
+            first.bottom = (area.top + area.bottom) / 2;
+            DrawTextW(d.hDC, r.primary.c_str(), -1, &first,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            area.top = first.bottom;
+            DrawTextW(d.hDC, r.secondary.c_str(), -1, &area,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        if (d.itemState & ODS_FOCUS)
+            DrawFocusRect(d.hDC, &d.rcItem);
+        RestoreDC(d.hDC, saved);
+    }
+    static LRESULT CALLBACK parent_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
+    {
+        auto p = reinterpret_cast<List *>(data);
+        try
+        {
+            if (p->hwnd && m == WM_CTLCOLORLISTBOX && reinterpret_cast<HWND>(l) == p->hwnd)
+            {
+                const auto c = p->context->theme.background;
+                const auto dc = reinterpret_cast<HDC>(w);
+                const auto rgb = RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255));
+                SetBkColor(dc, rgb);
+                SetDCBrushColor(dc, rgb);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
+            if (p->hwnd && m == WM_DRAWITEM && l &&
+                reinterpret_cast<DRAWITEMSTRUCT *>(l)->CtlType == ODT_LISTBOX &&
+                reinterpret_cast<DRAWITEMSTRUCT *>(l)->hwndItem == p->hwnd)
+            {
+                p->draw(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
+                return TRUE;
+            }
+            if (p->hwnd && m == WM_COMMAND && reinterpret_cast<HWND>(l) == p->hwnd &&
+                HIWORD(w) == LBN_SELCHANGE && !p->binding)
+            {
+                p->sync_selection();
+            }
+            if ((m == WM_SHOWWINDOW && !w) || (m == WM_ENABLE && !w) || m == WM_SIZE || m == WM_CANCELMODE)
+            {
+                p->last_down = 0;
+                p->cancel();
+                if (((m == WM_SHOWWINDOW && !w) || (m == WM_ENABLE && !w)) && p->hover)
+                {
+                    p->hover = 0;
+                    p->emit(AG_UI_LIST_HOVER);
+                }
+            }
+            if (m == WM_NCDESTROY)
+            {
+                RemoveWindowSubclass(h, parent_proc, reinterpret_cast<UINT_PTR>(p));
+                if (p->parent == h)
+                    p->parent = nullptr;
+            }
+            // Geometry already reflects this notification. Observe before
+            // forwarding: an application's resize callback may destroy the list.
+            if (p->hwnd && (m == WM_MOVE || m == WM_SIZE || m == WM_WINDOWPOSCHANGED))
+                p->hover_current();
+        }
+        catch (...)
+        {
+            error = L"List callback failed";
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data)
+    {
+        auto p = reinterpret_cast<List *>(data);
+        Dispatch input(p);
+        try
+        {
+            if (m == WM_LBUTTONDOWN)
+            {
+                POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                auto row = p->hit(point);
+                const auto generation = p->generation;
+                const auto time = DWORD(GetMessageTime());
+                // Native list activation cancels its previous capture first.
+                // Retain the new press only after that native transition settles.
+                const auto result = DefSubclassProc(h, m, w, l);
+                if (IsWindow(h) && p->generation == generation)
+                {
+                    if (row && (p->flags & AG_UI_LIST_REORDER) && GetCapture() != h)
+                        SetCapture(h);
+                    p->press = GetCapture() == h ? row : 0;
+                    p->press_generation = generation;
+                    p->down = point;
+                    p->down_time = time;
+                    p->last_down = row;
+                    p->last_generation = generation;
+                    p->last_point = point;
+                    p->last_time = time;
+                    p->sync_selection();
+                }
+                return result;
+            }
+            if (m == WM_LBUTTONDBLCLK)
+            {
+                POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                auto row = p->hit(point);
+                const bool valid =
+                    row && row == p->last_down && p->generation == p->last_generation &&
+                    DWORD(DWORD(GetMessageTime()) - p->last_time) <= GetDoubleClickTime() &&
+                    std::abs(point.x - p->last_point.x) <=
+                        GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi(h)) / 2 &&
+                    std::abs(point.y - p->last_point.y) <= GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi(h)) / 2;
+                p->last_down = 0;
+                p->cancel();
+                auto result = DefSubclassProc(h, m, w, l);
+                p->sync_selection();
+                if (valid)
+                    p->emit(AG_UI_LIST_ACTIVATED, row);
+                return result;
+            }
+            if (m == WM_MOUSEMOVE)
+            {
+                POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                p->hover_point(point);
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, h, 0};
+                TrackMouseEvent(&track);
+                if ((p->flags & AG_UI_LIST_REORDER) && p->press && p->press_generation == p->generation &&
+                    (w & MK_LBUTTON))
+                {
+                    if (!p->dragging && (std::abs(point.x - p->down.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                                         std::abs(point.y - p->down.y) >= GetSystemMetrics(SM_CYDRAG)))
+                    {
+                        if (GetCapture() != h)
+                            SetCapture(h);
+                        p->dragging = GetCapture() == h;
+                        if (p->dragging)
+                            p->last_down = 0;
+                    }
+                    if (p->dragging)
+                        return 0;
+                }
+            }
+            if (m == WM_MOUSELEAVE)
+            {
+                if (p->hover)
+                {
+                    p->hover = 0;
+                    p->emit(AG_UI_LIST_HOVER);
+                }
+                return 0;
+            }
+            if (m == WM_LBUTTONUP && p->dragging)
+            {
+                POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                RECT client{};
+                GetClientRect(h, &client);
+                auto row = p->press;
+                auto before = p->hit(point);
+                bool valid = PtInRect(&client, point) && p->generation == p->press_generation;
+                p->press = 0;
+                p->dragging = false;
+                p->ending = true;
+                if (GetCapture() == h)
+                    ReleaseCapture();
+                p->ending = false;
+                p->emit(valid ? AG_UI_LIST_DROP : AG_UI_LIST_DRAG_CANCELLED, row, before);
+                return 0;
+            }
+            if (m == WM_LBUTTONUP)
+                p->press = 0;
+            if (m == WM_KEYDOWN && w == VK_ESCAPE && p->press)
+            {
+                p->cancel();
+                return 0;
+            }
+            if ((m == WM_CAPTURECHANGED && reinterpret_cast<HWND>(l) != h) || m == WM_CANCELMODE ||
+                m == WM_KILLFOCUS || m == WM_SIZE || m == WM_WINDOWPOSCHANGING ||
+                (m == WM_SHOWWINDOW && !w) || (m == WM_ENABLE && !w))
+                p->cancel();
+            if (m == WM_NCDESTROY)
+            {
+                p->callback = nullptr;
+                p->cancel();
+                RemovePropW(h, list_property);
+                RemoveWindowSubclass(h, proc, reinterpret_cast<UINT_PTR>(p));
+                p->hwnd = nullptr;
+            }
+            const auto result = DefSubclassProc(h, m, w, l);
+            if (m == WM_LBUTTONUP || m == WM_KEYDOWN)
+                p->sync_selection();
+            if (m == WM_SETFONT)
+                SendMessageW(h, LB_SETITEMHEIGHT, 0, std::lround(p->row_height * dpi(h) / 96.f));
+            if (m == WM_VSCROLL || m == WM_MOUSEWHEEL || m == WM_KEYDOWN || m == WM_SIZE ||
+                m == WM_WINDOWPOSCHANGED)
+                p->hover_current();
+            return result;
+        }
+        catch (...)
+        {
+            error = L"List input failed";
+            return 0;
+        }
+    }
+};
+} // namespace
+bool ui_blocks_destroy(Object *p)
+{
+    return dispatch_source &&
+           (p == dispatch_source || p == dispatch_source->context ||
+            (p->hwnd && dispatch_source->hwnd &&
+             (p->hwnd == GetAncestor(dispatch_source->hwnd, GA_ROOT) ||
+              p->hwnd == owner_root(dispatch_source->hwnd) || IsChild(p->hwnd, dispatch_source->hwnd))));
+}
+void ui_window_retire(HWND hwnd)
+{
+    std::lock_guard catalog(wake_mutex);
+    for (auto i = wakes.begin(); i != wakes.end();)
+    {
+        auto state = i->second;
+        std::lock_guard lock(state->mutex);
+        if (state->hwnd == hwnd)
+        {
+            state->hwnd = nullptr;
+            i = wakes.erase(i);
+        }
+        else
+            ++i;
+    }
+}
+bool ui_window_message(Object *source, UINT m, WPARAM token)
+{
+    if (m != wake_message)
+        return false;
+    std::shared_ptr<Wake> state;
+    {
+        std::lock_guard lock(wake_mutex);
+        auto i = wakes.find(uint64_t(token));
+        if (i == wakes.end())
+            return true;
+        state = i->second;
+    }
+    ag_ui_wake_fn callback{};
+    void *user{};
+    uint64_t id{};
+    {
+        std::lock_guard lock(state->mutex);
+        if (state->hwnd != source->hwnd)
+            return true;
+        state->posted = false;
+        state->dispatching = true;
+        callback = state->callback;
+        user = state->user;
+        id = state->id;
+    }
+    Dispatch scope(source);
+    try
+    {
+        callback(user, id);
+    }
+    catch (...)
+    {
+        std::lock_guard lock(state->mutex);
+        state->dispatching = false;
+        throw;
+    }
+    {
+        std::lock_guard lock(state->mutex);
+        state->dispatching = false;
+    }
+    return true;
+}
+bool ui_route_at(MSG &message, POINT screen_position)
+{
+    if (message.message != WM_KEYDOWN || !(GetKeyState(VK_CONTROL) & 0x8000) ||
+        (GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000) ||
+        (message.wParam != 'C' && message.wParam != 'V'))
+        return false;
+    auto focus = GetFocus();
+    wchar_t cls[64]{};
+    GetClassNameW(focus, cls, 64);
+    if (wcsstr(cls, L"EDIT") || wcsstr(cls, L"Edit"))
+        return false;
+    if (GetCapture())
+        return false;
+    GUITHREADINFO info{sizeof(info)};
+    GetGUIThreadInfo(GetCurrentThreadId(), &info);
+    if (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE))
+        return false;
+    HWND target = focus;
+    if (message.wParam == 'V')
+    {
+        target = WindowFromPoint(screen_position);
+        // WindowFromPoint can skip STATIC/disabled children. They are still an
+        // overlay for object paste; resolve visible children without skipping them.
+        HWND child = target ? GetAncestor(target, GA_ROOT) : nullptr;
+        while (child)
+        {
+            POINT local = screen_position;
+            ScreenToClient(child, &local);
+            auto next = ChildWindowFromPointEx(child, local, CWP_SKIPINVISIBLE);
+            if (!next || next == child)
+                break;
+            child = next;
+        }
+        if (child)
+            target = child;
+    }
+    if (!target || GetWindowThreadProcessId(target, nullptr) != GetCurrentThreadId() ||
+        owner_root(target) != owner_root(focus) || !IsWindowEnabled(owner_root(focus)))
+        return false;
+    auto list = static_cast<List *>(GetPropW(target, list_property));
+    if (!list || !IsWindowVisible(target))
+        return false;
+    for (HWND h = target; h; h = GetParent(h))
+        if (!IsWindowEnabled(h))
+            return false;
+    const auto flag = message.wParam == 'V' ? AG_UI_LIST_POINTER_PASTE : AG_UI_LIST_CLIPBOARD;
+    if (!(list->flags & flag))
+        return false;
+    if (message.wParam == 'V')
+    {
+        POINT point = screen_position;
+        ScreenToClient(target, &point);
+        RECT area{};
+        GetClientRect(target, &area);
+        if (!PtInRect(&area, point))
+            return false;
+    }
+    if (!(message.lParam & (LPARAM(1) << 30)))
+        list->emit(message.wParam == 'V' ? AG_UI_LIST_PASTE : AG_UI_LIST_COPY, list->selected);
+    return true;
+}
+bool ui_route(MSG &message)
+{
+    if (message.message != WM_KEYDOWN || (message.wParam != 'C' && message.wParam != 'V'))
+        return false;
+    POINT point{};
+    GetCursorPos(&point);
+    return ui_route_at(message, point);
+}
+} // namespace ag
+using namespace ag;
+ag_result ag_ui_wake_bind(ag_handle h, uint64_t id, ag_ui_wake_fn callback, void *user, uint64_t *token)
+{
+    return api(
+        [&]
+        {
+            require(token && callback, L"Invalid wake binding");
+            *token = 0;
+            auto source = object(h);
+            source->ui();
+            require(source->kind == Kind::Window && IsWindow(source->hwnd),
+                    L"Wake requires live library Window");
+            auto state = std::make_shared<Wake>();
+            state->hwnd = source->hwnd;
+            state->thread = source->thread;
+            state->callback = callback;
+            state->user = user;
+            state->id = id;
+            std::lock_guard lock(wake_mutex);
+            require(next_wake != UINT64_MAX, L"Wake token space exhausted", E_OUTOFMEMORY);
+            size_t count{};
+            for (const auto &entry : wakes)
+                count += entry.second->hwnd == source->hwnd;
+            require(count < 64, L"At most 64 wake bindings per window", E_OUTOFMEMORY);
+            auto value = ++next_wake;
+            wakes.emplace(value, std::move(state));
+            *token = value;
+        });
+}
+ag_result ag_ui_wake_signal(uint64_t token)
+{
+    return api(
+        [&]
+        {
+            auto state = find_wake(token);
+            std::lock_guard lock(state->mutex);
+            require(state->hwnd, L"Wake retired", E_ABORT);
+            if (!state->posted)
+            {
+                wincheck(PostMessageW(state->hwnd, wake_message, WPARAM(token), 0), L"Wake enqueue failed");
+                state->posted = true;
+            }
+        });
+}
+ag_result ag_ui_wake_unbind(uint64_t token)
+{
+    return api(
+        [&]
+        {
+            auto state = find_wake(token);
+            require(state->thread == GetCurrentThreadId(), L"Unbind requires owning UI thread",
+                    RPC_E_WRONG_THREAD);
+            std::lock_guard catalog(wake_mutex);
+            std::lock_guard lock(state->mutex);
+            require(!state->dispatching, L"Defer unbind until callback returns",
+                    HRESULT_FROM_WIN32(ERROR_BUSY));
+            state->hwnd = nullptr;
+            wakes.erase(token);
+        });
+}
+ag_result ag_ui_list_create(ag_handle c, void *parent, ag_rect bounds, float row_height, uint64_t id,
+                            uint32_t flags, ag_ui_list_fn callback, void *user, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            output(out);
+            auto context = get<Context>(c, Kind::Context);
+            context->ui();
+            auto owner = static_cast<HWND>(parent);
+            require(IsWindow(owner) && GetWindowThreadProcessId(owner, nullptr) == GetCurrentThreadId(),
+                    L"Invalid list parent");
+            require(finite(row_height) && row_height >= 16 && row_height <= 256 && !(flags & ~7u),
+                    L"Invalid list options");
+            auto p = std::make_unique<List>(context);
+            p->parent = owner;
+            p->row_height = row_height;
+            p->layout_bounds = bounds;
+            p->has_bounds = true;
+            p->id = id;
+            p->flags = flags;
+            p->callback = callback;
+            p->user = user;
+            auto r = pixels(bounds, dpi(owner));
+            p->hwnd = CreateWindowExW(0, L"LISTBOX", L"",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY |
+                                          LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
+                                      r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr,
+                                      module(), nullptr);
+            wincheck(p->hwnd != nullptr, L"List creation failed");
+            SendMessageW(p->hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(context->font(0, false, dpi(owner))),
+                         TRUE);
+            SendMessageW(p->hwnd, LB_SETITEMHEIGHT, 0, std::lround(row_height * dpi(owner) / 96.f));
+            wincheck(SetPropW(p->hwnd, list_property, p.get()), L"List property failed");
+            wincheck(SetWindowSubclass(p->hwnd, List::proc, reinterpret_cast<UINT_PTR>(p.get()),
+                                       reinterpret_cast<DWORD_PTR>(p.get())),
+                     L"List input registration failed");
+            for (HWND ancestor = owner; ancestor; ancestor = GetParent(ancestor))
+            {
+                p->ancestors.push_back(ancestor);
+                wincheck(SetWindowSubclass(ancestor, List::parent_proc, reinterpret_cast<UINT_PTR>(p.get()),
+                                           reinterpret_cast<DWORD_PTR>(p.get())),
+                         L"List ancestor registration failed");
+            }
+            *out = p.release();
+        });
+}
+ag_result ag_ui_list_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t count, uint64_t selected,
+                          uint64_t generation)
+{
+    return api(
+        [&]
+        {
+            auto p = get<List>(h, Kind::UiList);
+            p->ui();
+            require(!p->busy && IsWindow(p->hwnd), L"List busy or destroyed", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(count <= 65535 && (!count || rows), L"Invalid rows");
+            std::vector<Row> prepared;
+            prepared.reserve(count);
+            std::unordered_set<uint64_t> ids;
+            size_t bytes{};
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                auto &r = rows[i];
+                require(r.id && ids.insert(r.id).second && r.primary && r.state <= 3 && !r.reserved,
+                        L"Invalid row identity/style");
+                size_t a = wcsnlen_s(r.primary, 4097), b = r.secondary ? wcsnlen_s(r.secondary, 4097) : 0;
+                require(a <= 4096 && b <= 4096, L"Row label too long");
+                bytes += (a + b + 2) * sizeof(wchar_t);
+                require(bytes <= 16 * 1024 * 1024, L"List text exceeds budget");
+                auto accessible = std::wstring(r.primary);
+                if (b)
+                    accessible += L", " + std::wstring(r.secondary);
+                prepared.push_back(
+                    {r.id, r.primary, r.secondary ? r.secondary : L"", std::move(accessible), r.state});
+            }
+            require(!selected || ids.contains(selected), L"Selected row absent");
+            p->cancel();
+            auto top = SendMessageW(p->hwnd, LB_GETTOPINDEX, 0, 0);
+            const bool same = p->generation == generation;
+            const bool redraw = (GetWindowLongPtrW(p->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+            p->binding = true;
+            if (redraw)
+                SendMessageW(p->hwnd, WM_SETREDRAW, FALSE, 0);
+            SendMessageW(p->hwnd, LB_RESETCONTENT, 0, 0);
+            p->rows = std::move(prepared);
+            p->generation = generation;
+            p->selected = selected;
+            p->hover = 0;
+            p->last_down = 0;
+            bool success = true;
+            for (const auto &r : p->rows)
+            {
+                if (SendMessageW(p->hwnd, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(r.accessible.c_str())) <
+                    0)
+                {
+                    success = false;
+                    break;
+                }
+            }
+            if (success)
+            {
+                SendMessageW(p->hwnd, LB_SETCURSEL, p->index(selected), 0);
+                if (same)
+                    SendMessageW(p->hwnd, LB_SETTOPINDEX, top, 0);
+            }
+            else
+            {
+                SendMessageW(p->hwnd, LB_RESETCONTENT, 0, 0);
+                p->rows.clear();
+                p->selected = 0;
+            }
+            if (redraw)
+                SendMessageW(p->hwnd, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(p->hwnd, nullptr, TRUE);
+            p->binding = false;
+            require(success, L"Native list allocation failed", E_OUTOFMEMORY);
+            p->hover_current();
+        });
+}
+ag_result ag_ui_list_selection(ag_handle h, uint64_t *selected)
+{
+    return api(
+        [&]
+        {
+            auto p = get<List>(h, Kind::UiList);
+            p->ui();
+            require(selected, L"Null selection output");
+            *selected = p->selected;
+        });
+}

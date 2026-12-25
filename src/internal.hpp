@@ -118,7 +118,7 @@ enum class Kind
     Scene,
     Settings,
     Path,
-    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface
+    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface, UiList
 };
 struct Context;
 struct D3D11Gpu;
@@ -188,6 +188,11 @@ inline void output(ag_handle *p)
     require(p != nullptr, L"Null output");
     *p = nullptr;
 }
+bool ui_blocks_destroy(Object *source);
+void ui_window_retire(HWND hwnd);
+bool ui_window_message(Object *source, UINT message, WPARAM value);
+bool ui_route(MSG &message);
+bool ui_route_at(MSG &message, POINT screen_position);
 inline HMODULE module()
 {
     HMODULE m{};

@@ -3,6 +3,7 @@
 #include "tray_icon.hpp"
 #include "choice_decision.hpp"
 #include <ass_graphics/transcript.h>
+#include <ass_graphics/ui.h>
 #include <utility>
 #include <charconv>
 #include <shobjidl.h>
@@ -93,7 +94,7 @@ struct Window final : Object
     Tray *tray{};
     bool exiting{};
     bool defer_close{};
-    HWND dialog_owner{}; bool owner_disabled{};
+    HWND dialog_owner{}; bool owner_disabled{}, modeless{};
     bool borderless{}; WINDOWPLACEMENT restored{sizeof(WINDOWPLACEMENT)};
     DWORD restored_style{},restored_exstyle{};
     uint32_t minimum_width{}, minimum_height{};
@@ -272,6 +273,7 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
         return DefWindowProcW(h, m, w, l);
     try
     {
+        if (ui_window_message(p, m, w)) return 0;
         if (p->activate_message && m == p->activate_message)
         {
             ShowWindow(h, SW_RESTORE);
@@ -424,6 +426,7 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
             }
             return 0;
         case WM_NCDESTROY:
+            ui_window_retire(h);
             if(p->owner_disabled && IsWindow(p->dialog_owner)){EnableWindow(p->dialog_owner,TRUE);p->owner_disabled=false;}
             RemovePropW(h, window_property);
             p->refresh.reset();
@@ -1603,7 +1606,7 @@ ag_result ag_window_show(ag_handle h, uint32_t s)
         {
             auto p = get<Window>(h, Kind::Window);
             p->ui();
-            if(p->dialog_owner){
+            if(p->dialog_owner && !p->modeless){
                 if(s && !p->owner_disabled){p->owner_disabled=IsWindowEnabled(p->dialog_owner)!=FALSE;if(p->owner_disabled)EnableWindow(p->dialog_owner,FALSE);}
                 if(!s && p->owner_disabled){EnableWindow(p->dialog_owner,TRUE);p->owner_disabled=false;}
             }
@@ -1643,6 +1646,7 @@ ag_result ag_window_run(ag_handle h, int32_t *exit)
                 if (message.hwnd && !IsWindow(message.hwnd))
                     return IsWindow(p->hwnd) != FALSE;
                 if(canvas_interaction_route(message)) return IsWindow(p->hwnd)!=FALSE;
+                if(ui_route(message)) return IsWindow(p->hwnd)!=FALSE;
                 const HWND root = message.hwnd ? GetAncestor(message.hwnd, GA_ROOT) : nullptr;
                 const bool library_window = root && GetPropW(root, window_property);
                 if(library_window && message.message==WM_KEYDOWN){auto target=static_cast<Window *>(GetPropW(root,window_property));if(!target->dialog_owner && IsWindowEnabled(root)){uint32_t modifiers=(GetKeyState(VK_SHIFT)<0?1:0)|(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?4:0);for(auto &shortcut:target->shortcuts)if(shortcut.key==message.wParam && shortcut.modifiers==modifiers){if(!(message.lParam & (LPARAM(1)<<30)) && target->callback)target->callback(target->user,shortcut.id,AG_SHORTCUT,0);return IsWindow(p->hwnd)!=FALSE;}}}
@@ -1704,6 +1708,7 @@ ag_result ag_window_close(ag_handle h)
         {
             auto p = get<Window>(h, Kind::Window);
             p->ui();
+            require(!ui_blocks_destroy(p), L"Defer close until UI callback returns", HRESULT_FROM_WIN32(ERROR_BUSY));
             p->exiting = true;
             SendMessageW(p->hwnd, WM_CLOSE, 0, 0);
         });
@@ -2773,3 +2778,20 @@ ag_result ag_window_client_size(ag_handle h, uint32_t width, uint32_t height)
 #include "window_additions.inc"
 
 ag_result ag_window_shortcut(ag_handle h,uint32_t key,uint32_t modifiers,uint32_t id){return api([&]{auto w=get<Window>(h,Kind::Window);w->ui();require(key>0&&key<=255&&(modifiers&~uint32_t(7|AG_SHORTCUT_REPEAT))==0,L"Invalid shortcut");auto i=std::find_if(w->shortcuts.begin(),w->shortcuts.end(),[&](auto &v){return v.key==key&&(v.modifiers&7)==(modifiers&7);});if(i!=w->shortcuts.end()){if(!id)w->shortcuts.erase(i);else {i->id=id;i->modifiers=modifiers;}}else if(id){require(w->shortcuts.size()<32,L"Shortcut limit exceeded");w->shortcuts.push_back({key,modifiers,id});}});}
+
+ag_result ag_ui_modeless_create(ag_handle h,const wchar_t *title,uint32_t width,uint32_t height,
+                               ag_event_fn callback,void *user,ag_handle *out){
+    return api([&]{
+        output(out);auto owner=get<Window>(h,Kind::Window);owner->ui();
+        require(IsWindow(owner->hwnd)&&width>0&&height>0&&width<=INT_MAX&&height<=INT_MAX,L"Invalid modeless owner/size");
+        ag_handle created{};check(ag_window_create(owner->context,title,int32_t(width),int32_t(height),callback,user,&created),L"Modeless creation failed");
+        auto child=static_cast<Window*>(created);
+        child->dialog_owner=owner->hwnd;child->modeless=true;
+        SetLastError(0);
+        const auto previous=SetWindowLongPtrW(child->hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner->hwnd));
+        if(!previous&&GetLastError()) { auto failure=HRESULT_FROM_WIN32(GetLastError());delete child;check(failure,L"Modeless owner association failed"); }
+        auto style=GetWindowLongPtrW(child->hwnd,GWL_EXSTYLE);
+        SetWindowLongPtrW(child->hwnd,GWL_EXSTYLE,style|WS_EX_TOOLWINDOW);
+        *out=child;
+    });
+}
