@@ -142,6 +142,7 @@ extern "C"
         AG_BUTTON_PRESS = 16, AG_BUTTON_RELEASE = 17, AG_BUTTON_CANCEL = 18,
         /* Opt-in: accepted index / cancelled opening index. */
         AG_CHOICE_ACCEPTED = 19, AG_CHOICE_CANCELLED = 20,
+        AG_POINTER_ENTER = 21, AG_POINTER_LEAVE = 22,
         AG_SHORTCUT = 1000
     };
     typedef enum ag_control_event_flags
@@ -154,7 +155,10 @@ extern "C"
         AG_CONTROL_NOTIFY_DROPDOWN = 32,
         AG_CONTROL_NOTIFY_BUTTON_EDGES = 64,
         /* AG_CHOICE only; existing AG_VALUE_CHANGED previews remain. */
-        AG_CONTROL_NOTIFY_CHOICE_DECISION = 128
+        AG_CONTROL_NOTIFY_CHOICE_DECISION = 128,
+        /* AG_BUTTON only: real mouse boundary changes, independent of focus/click. */
+        AG_CONTROL_NOTIFY_HOVER = 256,
+        AG_CONTROL_NAV_HORIZONTAL = 512
     } ag_control_event_flags;
     typedef enum ag_navigation
     {
@@ -167,7 +171,8 @@ extern "C"
         AG_NAV_HOME,
         AG_NAV_END,
         AG_NAV_ENTER,
-        AG_NAV_ESCAPE
+        AG_NAV_ESCAPE,
+        AG_NAV_LEFT, AG_NAV_RIGHT
     } ag_navigation;
     typedef enum ag_control_activity_flags
     {

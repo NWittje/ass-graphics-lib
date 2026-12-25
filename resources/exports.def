@@ -194,3 +194,13 @@ EXPORTS
     ag_ui_list_create @192
     ag_ui_list_bind @193
     ag_ui_list_selection @194
+    ag_ui_slider_bind @195
+    ag_ui_field_configure @196
+    ag_ui_control_role_set @197
+    ag_ui_popup_create @198
+    ag_ui_popup_bind @199
+    ag_ui_popup_show @200
+    ag_ui_popup_close @201
+    ag_ui_popup_edit @202
+    ag_ui_swatch_create @203
+    ag_ui_swatch_bind @204

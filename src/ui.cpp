@@ -56,12 +56,20 @@ struct Row
     std::wstring primary, secondary, accessible;
     uint32_t state;
 };
+struct Popup;
+static constexpr wchar_t popup_property[]=L"ASS.Graphics.Popup.1";
+static thread_local Popup *active_popup{};
+static bool popup_route(MSG &);
+static bool popup_clipboard(MSG &,HWND);
 struct List final : Object
 {
     uint64_t id{}, generation{}, hover{}, selected{}, press{}, press_generation{}, pending_cancel{};
     ag_ui_list_fn callback{};
     void *user{};
     std::vector<Row> rows;
+    Popup *popup{};
+    std::vector<uint32_t> palette;
+    uint64_t current{};
     float row_height{};
     uint32_t flags{};
     HWND parent{};
@@ -191,6 +199,25 @@ struct List final : Object
         }
         ending = false;
     }
+    void create(HWND owner,ag_rect bounds,bool horizontal=false)
+    {
+        parent=owner;layout_bounds=bounds;has_bounds=true;
+        auto r=pixels(bounds,dpi(owner));
+        hwnd=CreateWindowExW(0,L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LBS_NOTIFY|
+             LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOINTEGRALHEIGHT|
+             (horizontal?LBS_MULTICOLUMN:WS_VSCROLL),r.left,r.top,r.right-r.left,r.bottom-r.top,
+             owner,nullptr,module(),nullptr);
+        wincheck(hwnd!=nullptr,L"List creation failed");
+        SendMessageW(hwnd,WM_SETFONT,reinterpret_cast<WPARAM>(context->font(0,false,dpi(owner))),TRUE);
+        SendMessageW(hwnd,LB_SETITEMHEIGHT,0,std::lround(row_height*dpi(owner)/96.f));
+        wincheck(SetPropW(hwnd,list_property,this),L"List property failed");
+        wincheck(SetWindowSubclass(hwnd,proc,reinterpret_cast<UINT_PTR>(this),reinterpret_cast<DWORD_PTR>(this)),L"List input registration failed");
+        for(auto ancestor=owner;ancestor;ancestor=GetParent(ancestor))
+        {
+            ancestors.push_back(ancestor);
+            wincheck(SetWindowSubclass(ancestor,parent_proc,reinterpret_cast<UINT_PTR>(this),reinterpret_cast<DWORD_PTR>(this)),L"List ancestor registration failed");
+        }
+    }
     void draw(const DRAWITEMSTRUCT &d)
     {
         if (d.itemID >= rows.size())
@@ -209,12 +236,35 @@ struct List final : Object
         auto rgb = [](ag_color c) { return RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)); };
         SetDCBrushColor(d.hDC, rgb(bg));
         FillRect(d.hDC, &d.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        if (!palette.empty() && d.itemID<palette.size())
+        {
+            const auto v=palette[d.itemID];const auto fill=RGB((v>>16)&255,(v>>8)&255,v&255);
+            const int saved=SaveDC(d.hDC),cx=(d.rcItem.left+d.rcItem.right)/2,cy=(d.rcItem.top+d.rcItem.bottom)/2;
+            const int radius=MulDiv(13,dpi(hwnd),96);
+            SetDCBrushColor(d.hDC,fill);SetDCPenColor(d.hDC,((v>>16&255)*299+(v>>8&255)*587+(v&255)*114)>128000?RGB(0,0,0):RGB(255,255,255));
+            SelectObject(d.hDC,GetStockObject(DC_PEN));SelectObject(d.hDC,GetStockObject(DC_BRUSH));
+            Ellipse(d.hDC,cx-radius,cy-radius,cx+radius,cy+radius);
+            if(current==r.id){SelectObject(d.hDC,GetStockObject(NULL_BRUSH));SetDCPenColor(d.hDC,rgb(t.accent));Ellipse(d.hDC,cx-radius-3,cy-radius-3,cx+radius+3,cy+radius+3);}
+            if(d.itemState&ODS_FOCUS) DrawFocusRect(d.hDC,&d.rcItem);
+            RestoreDC(d.hDC,saved);return;
+        }
         const int saved = SaveDC(d.hDC);
         SetBkMode(d.hDC, TRANSPARENT);
         SetTextColor(d.hDC, rgb(fg));
         SelectObject(d.hDC, context->font(0, false, dpi(hwnd)));
         RECT area = d.rcItem;
         area.left += MulDiv(7, dpi(hwnd), 96);
+        if(popup)
+        {
+            if(current==r.id)
+            {
+                const auto pen=SelectObject(d.hDC,GetStockObject(DC_PEN));SetDCPenColor(d.hDC,rgb(fg));
+                const int x=area.left,y=(area.top+area.bottom)/2;
+                MoveToEx(d.hDC,x,y,nullptr);LineTo(d.hDC,x+MulDiv(3,dpi(hwnd),96),y+MulDiv(3,dpi(hwnd),96));
+                LineTo(d.hDC,x+MulDiv(10,dpi(hwnd),96),y-MulDiv(4,dpi(hwnd),96));SelectObject(d.hDC,pen);
+            }
+            area.left+=MulDiv(16,dpi(hwnd),96);
+        }
         area.right -= MulDiv(7, dpi(hwnd), 96);
         if (r.secondary.empty())
             DrawTextW(d.hDC, r.primary.c_str(), -1, &area,
@@ -292,7 +342,7 @@ struct List final : Object
         Dispatch input(p);
         try
         {
-            if (m == WM_LBUTTONDOWN)
+            if (m == WM_LBUTTONDOWN || (p->popup && m==WM_LBUTTONDBLCLK))
             {
                 POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 auto row = p->hit(point);
@@ -384,7 +434,13 @@ struct List final : Object
                 return 0;
             }
             if (m == WM_LBUTTONUP)
-                p->press = 0;
+            {
+                const auto row=p->hit({GET_X_LPARAM(l),GET_Y_LPARAM(l)});
+                const bool choose=p->popup&&row&&row==p->last_down&&p->generation==p->last_generation;
+                p->press=0;
+                const auto result=DefSubclassProc(h,m,w,l);p->sync_selection();
+                if(choose)p->emit(8,row);return result;
+            }
             if (m == WM_KEYDOWN && w == VK_ESCAPE && p->press)
             {
                 p->cancel();
@@ -420,6 +476,11 @@ struct List final : Object
     }
 };
 } // namespace
+UiCallbackScope::UiCallbackScope(Object *source) noexcept : previous(dispatch_source)
+{
+    dispatch_source = source;
+}
+UiCallbackScope::~UiCallbackScope() { dispatch_source = previous; }
 bool ui_blocks_destroy(Object *p)
 {
     return dispatch_source &&
@@ -506,7 +567,16 @@ bool ui_route_at(MSG &message, POINT screen_position)
     HWND target = focus;
     if (message.wParam == 'V')
     {
-        target = WindowFromPoint(screen_position);
+        target = nullptr;
+        // Unlike WindowFromPoint, include STATIC/disabled top-level overlays.
+        // Inspect z-order only for an explicit object-paste keystroke.
+        for(auto top=GetTopWindow(nullptr);top;top=GetWindow(top,GW_HWNDNEXT))
+        {
+            RECT area{};if(!IsWindowVisible(top)||!GetWindowRect(top,&area)||!PtInRect(&area,screen_position))continue;
+            auto region=CreateRectRgn(0,0,0,0);const auto kind=GetWindowRgn(top,region);
+            const bool inside=kind==ERROR||PtInRegion(region,screen_position.x-area.left,screen_position.y-area.top);
+            DeleteObject(region);if(inside){target=top;break;}
+        }
         // WindowFromPoint can skip STATIC/disabled children. They are still an
         // overlay for object paste; resolve visible children without skipping them.
         HWND child = target ? GetAncestor(target, GA_ROOT) : nullptr;
@@ -526,11 +596,12 @@ bool ui_route_at(MSG &message, POINT screen_position)
         owner_root(target) != owner_root(focus) || !IsWindowEnabled(owner_root(focus)))
         return false;
     auto list = static_cast<List *>(GetPropW(target, list_property));
-    if (!list || !IsWindowVisible(target))
+    if (!IsWindowVisible(target))
         return false;
     for (HWND h = target; h; h = GetParent(h))
         if (!IsWindowEnabled(h))
             return false;
+    if(!list)return popup_clipboard(message,target);
     const auto flag = message.wParam == 'V' ? AG_UI_LIST_POINTER_PASTE : AG_UI_LIST_CLIPBOARD;
     if (!(list->flags & flag))
         return false;
@@ -549,11 +620,12 @@ bool ui_route_at(MSG &message, POINT screen_position)
 }
 bool ui_route(MSG &message)
 {
+    if(popup_route(message))return true;
     if (message.message != WM_KEYDOWN || (message.wParam != 'C' && message.wParam != 'V'))
         return false;
-    POINT point{};
-    GetCursorPos(&point);
-    return ui_route_at(message, point);
+    // MSG.pt records the pointer when this key was queued. A later cursor
+    // position could paste into a different selector after a busy UI frame.
+    return ui_route_at(message, message.pt);
 }
 } // namespace ag
 using namespace ag;
@@ -631,35 +703,8 @@ ag_result ag_ui_list_create(ag_handle c, void *parent, ag_rect bounds, float row
             require(finite(row_height) && row_height >= 16 && row_height <= 256 && !(flags & ~7u),
                     L"Invalid list options");
             auto p = std::make_unique<List>(context);
-            p->parent = owner;
-            p->row_height = row_height;
-            p->layout_bounds = bounds;
-            p->has_bounds = true;
-            p->id = id;
-            p->flags = flags;
-            p->callback = callback;
-            p->user = user;
-            auto r = pixels(bounds, dpi(owner));
-            p->hwnd = CreateWindowExW(0, L"LISTBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY |
-                                          LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
-                                      r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr,
-                                      module(), nullptr);
-            wincheck(p->hwnd != nullptr, L"List creation failed");
-            SendMessageW(p->hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(context->font(0, false, dpi(owner))),
-                         TRUE);
-            SendMessageW(p->hwnd, LB_SETITEMHEIGHT, 0, std::lround(row_height * dpi(owner) / 96.f));
-            wincheck(SetPropW(p->hwnd, list_property, p.get()), L"List property failed");
-            wincheck(SetWindowSubclass(p->hwnd, List::proc, reinterpret_cast<UINT_PTR>(p.get()),
-                                       reinterpret_cast<DWORD_PTR>(p.get())),
-                     L"List input registration failed");
-            for (HWND ancestor = owner; ancestor; ancestor = GetParent(ancestor))
-            {
-                p->ancestors.push_back(ancestor);
-                wincheck(SetWindowSubclass(ancestor, List::parent_proc, reinterpret_cast<UINT_PTR>(p.get()),
-                                           reinterpret_cast<DWORD_PTR>(p.get())),
-                         L"List ancestor registration failed");
-            }
+            p->row_height=row_height;p->id=id;p->flags=flags;p->callback=callback;p->user=user;
+            p->create(owner,bounds);
             *out = p.release();
         });
 }
@@ -696,6 +741,7 @@ ag_result ag_ui_list_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t coun
             p->cancel();
             auto top = SendMessageW(p->hwnd, LB_GETTOPINDEX, 0, 0);
             const bool same = p->generation == generation;
+            const auto previous_selected=p->selected;
             const bool redraw = (GetWindowLongPtrW(p->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
             p->binding = true;
             if (redraw)
@@ -719,7 +765,7 @@ ag_result ag_ui_list_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t coun
             if (success)
             {
                 SendMessageW(p->hwnd, LB_SETCURSEL, p->index(selected), 0);
-                if (same)
+                if (same && (!selected || selected==previous_selected))
                     SendMessageW(p->hwnd, LB_SETTOPINDEX, top, 0);
             }
             else
@@ -747,3 +793,4 @@ ag_result ag_ui_list_selection(ag_handle h, uint64_t *selected)
             *selected = p->selected;
         });
 }
+#include "ui_popup_impl.hpp"

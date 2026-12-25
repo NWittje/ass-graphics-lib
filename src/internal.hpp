@@ -118,9 +118,18 @@ enum class Kind
     Scene,
     Settings,
     Path,
-    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface, UiList
+    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface, UiList, UiPopup, UiSwatch
 };
 struct Context;
+struct Object;
+bool ui_tooltips_suppressed(Object*) noexcept;
+bool control_tooltip_suppressed(Object*) noexcept;
+struct UiCallbackScope
+{
+    Object *previous;
+    explicit UiCallbackScope(Object *source) noexcept;
+    ~UiCallbackScope();
+};
 struct D3D11Gpu;
 struct Object
 {

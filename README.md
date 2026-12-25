@@ -1,8 +1,8 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.21.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.22.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
-Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. The transient popup host, segmented entry, swatches, transactional sliders and generic button hover remain subsequent opt-in extensions.
+Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. Version 1.22 adds opt-in anchored transient selectors/command menus, native segmented or custom ASCII fields, colour swatches, compact transactional percent sliders, mouse-only button hover, and heading/muted/icon roles. Existing controls retain their default behaviour. The UI additions currently have native C/C++ wrappers; existing managed bindings remain compatible.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 

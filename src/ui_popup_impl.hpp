@@ -1,0 +1,936 @@
+// Private transient host; Window::run routes only event traffic to the active
+// session. Native list/edit/button children own editing and accessibility.
+namespace ag
+{
+namespace
+{
+thread_local std::vector<Popup *> popup_bindings;
+struct Popup final : Object
+{
+    Object *anchor_object{};
+    HWND anchor{}, previous_focus{}, header{};
+    std::vector<HWND> ancestors;
+    std::unique_ptr<List> list;
+    ag_handle editor{};
+    std::array<ag_handle, 3> buttons{};
+    std::array<uint64_t, 3> action_ids{};
+    uint32_t action_count{}, flags{};
+    uint64_t id{}, generation{};
+    float width{}, row_height{};
+    ag_ui_popup_fn callback{};
+    void *user{};
+    bool open{}, keyboard{}, busy{}, positioning{}, entered{}, transit{}, editing{}, horizontal{},
+        disposing{}, last_keyboard{};
+    POINT transit_origin{};
+    LONG distance{};
+    RECT source_rect{}, panel_rect{}, bridge{};
+    Popup(Context *c) : Object(Kind::UiPopup, c) {}
+    ~Popup()
+    {
+        disposing = true;
+        std::erase(popup_bindings, this);
+        callback = nullptr;
+        close(AG_UI_DISMISS_SOURCE, false);
+        for (auto h : ancestors)
+            if (IsWindow(h))
+                RemoveWindowSubclass(h, source_proc, reinterpret_cast<UINT_PTR>(this));
+        for (auto h : buttons)
+            if (h)
+                ag_destroy(h);
+        if (editor)
+            ag_destroy(editor);
+        list.reset();
+        if (IsWindow(hwnd))
+            DestroyWindow(hwnd);
+    }
+    bool callback_active() const override
+    {
+        return busy;
+    }
+    void mutable_session()
+    {
+        ui();
+        require(!busy, L"Defer popup source mutation", HRESULT_FROM_WIN32(ERROR_BUSY));
+    }
+    void emit(uint32_t event_kind, uint32_t reason = 0, uint64_t row = 0, uint64_t action = 0,
+              uint64_t before = 0)
+    {
+        if (!callback || busy || disposing)
+            return;
+        ag_ui_popup_event e{sizeof(e), 1, event_kind, reason, id, generation, row, action, before};
+        UiCallbackScope source(anchor_object ? anchor_object : this);
+        busy = true;
+        struct Reset
+        {
+            bool &b;
+            ~Reset()
+            {
+                b = false;
+            }
+        } reset{busy};
+        callback(user, &e);
+    }
+    void close(uint32_t reason, bool restore)
+    {
+        if (!open)
+            return;
+        open = false;
+        if (active_popup == this)
+            active_popup = nullptr;
+        if (list)
+            list->cancel();
+        ShowWindow(hwnd, SW_HIDE);
+        for (auto object : context->objects)
+            if (object->tooltip)
+                SendMessageW(object->tooltip, TTM_ACTIVATE, !control_tooltip_suppressed(object), 0);
+        if (restore && IsWindow(previous_focus) && IsWindowVisible(previous_focus) &&
+            IsWindowEnabled(previous_focus))
+            SetFocus(previous_focus);
+        emit(AG_UI_POPUP_DISMISSED, reason);
+    }
+    static void __cdecl list_event(void *user, const ag_ui_list_event *e)
+    {
+        auto p = static_cast<Popup *>(user);
+        if (!p->open || e->generation != p->generation)
+            return;
+        switch (e->kind)
+        {
+        case 8:
+            p->emit(AG_UI_POPUP_CHOSEN, 0, e->row_id);
+            break;
+        case AG_UI_LIST_COPY:
+            p->emit(AG_UI_POPUP_COPY, 0, e->row_id);
+            break;
+        case AG_UI_LIST_PASTE:
+            p->emit(AG_UI_POPUP_PASTE, 0, e->row_id);
+            break;
+        case AG_UI_LIST_DROP:
+            p->emit(AG_UI_POPUP_DROP, 0, e->row_id, 0, e->before_id);
+            break;
+        case AG_UI_LIST_DRAG_CANCELLED:
+            p->emit(AG_UI_POPUP_DRAG_CANCELLED, 0, e->row_id);
+            break;
+        }
+    }
+    static void __cdecl button_event(void *user, uint32_t index, uint32_t kind, double)
+    {
+        auto p = static_cast<Popup *>(user);
+        if (p->open && kind == AG_CLICK && index < p->action_count)
+            p->emit(AG_UI_POPUP_ACTION, 0, 0, p->action_ids[index]);
+    }
+    bool source_visible()
+    {
+        if (!IsWindow(anchor) || !IsWindowVisible(anchor) || !IsWindowEnabled(anchor))
+            return false;
+        if (!GetWindowRect(anchor, &source_rect))
+            return false;
+        RECT visible = source_rect;
+        for (auto parent = GetParent(anchor); parent; parent = GetParent(parent))
+        {
+            if (!IsWindowVisible(parent) || !IsWindowEnabled(parent) || IsIconic(parent))
+                return false;
+            RECT r{};
+            GetClientRect(parent, &r);
+            MapWindowPoints(parent, nullptr, reinterpret_cast<POINT *>(&r), 2);
+            if (!IntersectRect(&visible, &visible, &r))
+                return false;
+            // GetParent returns an owner for WS_POPUP. Owners constrain
+            // lifetime/z-order, not the owned window's physical client clip.
+            if (!(GetWindowLongPtrW(parent, GWL_STYLE) & WS_CHILD))
+                break;
+        }
+        return true;
+    }
+    void position(bool use_popup_dpi = false)
+    {
+        if (positioning || !IsWindow(hwnd) || !list)
+            return;
+        positioning = true;
+        struct Reset
+        {
+            bool &b;
+            ~Reset()
+            {
+                b = false;
+            }
+        } reset{positioning};
+        if (!source_visible())
+        {
+            close(AG_UI_DISMISS_SOURCE, false);
+            return;
+        }
+        MONITORINFO monitor{sizeof(monitor)};
+        wincheck(GetMonitorInfoW(MonitorFromRect(&source_rect, MONITOR_DEFAULTTONEAREST), &monitor),
+                 L"Popup work area unavailable");
+        const auto scale = use_popup_dpi ? dpi(hwnd) : dpi(anchor);
+        const int gap = MulDiv(6, scale, 96), padding = MulDiv(4, scale, 96);
+        const int head = GetWindowTextLengthW(header) ? MulDiv(28, scale, 96) : 0;
+        const int footer = (action_count || editing) ? MulDiv(34, scale, 96) : 0;
+        const int row = std::max(1, int(std::lround(row_height * scale / 96.f)));
+        const int w =
+            std::min(int(std::lround(width * scale / 96.f)), int(monitor.rcWork.right - monitor.rcWork.left));
+        const int desired = horizontal ? row : row * std::clamp(int(list->rows.size()), 1, 12);
+        const int height =
+            std::min(desired + head + footer + 2 * padding, int(monitor.rcWork.bottom - monitor.rcWork.top));
+        int x = source_rect.right + gap, y = source_rect.top;
+        if (flags & AG_UI_POPUP_BELOW)
+        {
+            x = source_rect.left;
+            y = source_rect.bottom + gap;
+        }
+        else if (x + w > monitor.rcWork.right)
+            x = source_rect.left - gap - w;
+        x = std::clamp(x, int(monitor.rcWork.left), int(monitor.rcWork.right) - w);
+        y = std::clamp(y, int(monitor.rcWork.top), int(monitor.rcWork.bottom) - height);
+        SetWindowPos(hwnd, HWND_TOP, x, y, w, height, SWP_NOACTIVATE);
+        if (!use_popup_dpi && dpi(hwnd) != scale)
+        {
+            positioning = false;
+            position(true);
+            return;
+        }
+        auto font = context->font(0, false, dpi(hwnd));
+        for (auto child : std::array<HWND, 2>{list->hwnd, editor ? object(editor)->hwnd : nullptr})
+            if (child && reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) != font)
+                SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        const auto heading = context->font(0, true, dpi(hwnd));
+        if (reinterpret_cast<HFONT>(SendMessageW(header, WM_GETFONT, 0, 0)) != heading)
+            SendMessageW(header, WM_SETFONT, reinterpret_cast<WPARAM>(heading), TRUE);
+        for (auto button : buttons)
+            if (button)
+            {
+                auto child = object(button)->hwnd;
+                if (reinterpret_cast<HFONT>(SendMessageW(child, WM_GETFONT, 0, 0)) != font)
+                    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            }
+        GetWindowRect(hwnd, &panel_rect);
+        bridge = {std::min(source_rect.right, panel_rect.right), source_rect.top,
+                  std::max(source_rect.left, panel_rect.left), source_rect.bottom};
+        if (flags & AG_UI_POPUP_BELOW)
+            bridge = {source_rect.left, source_rect.bottom, source_rect.right, panel_rect.top};
+        MoveWindow(header, padding, padding, w - 2 * padding, head, TRUE);
+        MoveWindow(list->hwnd, padding, padding + head, w - 2 * padding,
+                   std::max(1, height - head - footer - 2 * padding), TRUE);
+        if (horizontal)
+            SendMessageW(list->hwnd, LB_SETCOLUMNWIDTH, row, 0);
+        for (uint32_t i = 0; i < 3; ++i)
+            if (buttons[i])
+            {
+                const auto h = object(buttons[i])->hwnd;
+                ShowWindow(h, !editing && i < action_count ? SW_SHOWNA : SW_HIDE);
+                if (!editing && i < action_count)
+                    MoveWindow(h, padding + int(i) * (w - 2 * padding) / int(action_count), height - footer,
+                               (w - 2 * padding) / int(action_count), footer - padding, TRUE);
+            }
+        if (editor)
+        {
+            auto h = object(editor)->hwnd;
+            ShowWindow(h, editing ? SW_SHOWNA : SW_HIDE);
+            if (editing)
+                MoveWindow(h, padding, height - footer, w - 2 * padding, footer - padding, TRUE);
+        }
+    }
+    static int64_t cross(POINT a, POINT b, POINT p)
+    {
+        return int64_t(b.x - a.x) * (p.y - a.y) - int64_t(b.y - a.y) * (p.x - a.x);
+    }
+    bool triangle(POINT p)
+    {
+        const bool right = panel_rect.left >= source_rect.right;
+        const LONG edge = right ? panel_rect.left : panel_rect.right;
+        POINT a{edge, panel_rect.top}, b{edge, panel_rect.bottom};
+        auto x = cross(transit_origin, a, p), y = cross(a, b, p), z = cross(b, transit_origin, p);
+        const bool inside = (x >= 0 && y >= 0 && z >= 0) || (x <= 0 && y <= 0 && z <= 0);
+        const LONG d = std::abs(edge - p.x);
+        if (!inside || d > distance)
+            return false;
+        distance = d;
+        return true;
+    }
+    void pointer(POINT p)
+    {
+        if (!open)
+            return;
+        if (PtInRect(&source_rect, p))
+        {
+            transit_origin = p;
+            distance =
+                std::abs((panel_rect.left >= source_rect.right ? panel_rect.left : panel_rect.right) - p.x);
+            transit = true;
+            return;
+        }
+        if (PtInRect(&panel_rect, p))
+        {
+            entered = true;
+            transit = false;
+            keyboard = false;
+            return;
+        }
+        if (keyboard || (editing && GetFocus() == object(editor)->hwnd))
+            return;
+        if (PtInRect(&bridge, p))
+            return;
+        if (!(flags & AG_UI_POPUP_BELOW) && !entered && transit && triangle(p))
+            return;
+        close(AG_UI_DISMISS_LEAVE, false);
+    }
+    static LRESULT CALLBACK source_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) noexcept
+    {
+        auto p = reinterpret_cast<Popup *>(data);
+        try
+        {
+            if (h == p->anchor)
+            {
+                if (m == WM_LBUTTONDOWN)
+                    p->last_keyboard = false;
+                if (m == WM_KEYDOWN && (w == VK_RETURN || w == VK_SPACE || w == VK_DOWN))
+                    p->last_keyboard = true;
+                if (m == WM_KEYDOWN && w == VK_DOWN && !(p->flags & AG_UI_POPUP_CALLER_DOWN) &&
+                    !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000))
+                {
+                    if (!(l & (LPARAM(1) << 30)))
+                        p->show(true);
+                    return 0;
+                }
+            }
+            if (m == WM_NCDESTROY)
+            {
+                RemoveWindowSubclass(h, source_proc, reinterpret_cast<UINT_PTR>(p));
+                if (h == p->anchor)
+                {
+                    p->close(AG_UI_DISMISS_SOURCE, false);
+                    p->anchor = nullptr;
+                    p->anchor_object = nullptr;
+                }
+            }
+            if ((m == WM_SHOWWINDOW && !w) || (m == WM_ENABLE && !w))
+                p->close(AG_UI_DISMISS_SOURCE, false);
+            if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE && reinterpret_cast<HWND>(l) != p->hwnd)
+                p->close(AG_UI_DISMISS_DEACTIVATE, false);
+            if (p->open && (m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED || m == WM_SIZE ||
+                            m == WM_VSCROLL || m == WM_MOUSEWHEEL))
+                p->position();
+            if (p->open && (m == WM_MOUSEMOVE || m == WM_MOUSELEAVE))
+            {
+                POINT point{};
+                GetCursorPos(&point);
+                p->pointer(point);
+                TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
+                TrackMouseEvent(&t);
+            }
+        }
+        catch (...)
+        {
+            error = L"Popup source event failed";
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
+    {
+        auto p = reinterpret_cast<Popup *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (m == WM_NCCREATE)
+        {
+            p = static_cast<Popup *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);
+            p->hwnd = h;
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(p));
+        }
+        if (!p)
+            return DefWindowProcW(h, m, w, l);
+        try
+        {
+            if (m == WM_ERASEBKGND)
+            {
+                auto c = p->context->theme.background;
+                SetDCBrushColor(reinterpret_cast<HDC>(w),
+                                RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)));
+                RECT r{};
+                GetClientRect(h, &r);
+                FillRect(reinterpret_cast<HDC>(w), &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                return 1;
+            }
+            if (m == WM_CTLCOLORSTATIC)
+            {
+                const auto bg = p->context->theme.background, fg = p->context->theme.foreground;
+                const auto dc = reinterpret_cast<HDC>(w);
+                SetTextColor(dc, RGB(BYTE(fg.r * 255), BYTE(fg.g * 255), BYTE(fg.b * 255)));
+                SetBkColor(dc, RGB(BYTE(bg.r * 255), BYTE(bg.g * 255), BYTE(bg.b * 255)));
+                SetDCBrushColor(dc, GetBkColor(dc));
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
+            if (m == WM_CLOSE)
+            {
+                p->close(AG_UI_DISMISS_CALLER, true);
+                return 0;
+            }
+            if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE &&
+                reinterpret_cast<HWND>(l) != GetAncestor(p->anchor, GA_ROOT))
+                p->close(AG_UI_DISMISS_DEACTIVATE, false);
+            if (m == WM_DPICHANGED)
+                p->position();
+            if (m == WM_NCDESTROY)
+            {
+                p->close(AG_UI_DISMISS_SOURCE, false);
+                p->hwnd = nullptr;
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            }
+        }
+        catch (...)
+        {
+            error = L"Popup event failed";
+        }
+        return DefWindowProcW(h, m, w, l);
+    }
+    void create(Object *source, float w, float row, uint32_t options)
+    {
+        anchor_object = source;
+        anchor = source->hwnd;
+        width = w;
+        row_height = row;
+        flags = options;
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.hInstance = module();
+        wc.lpfnWndProc = proc;
+        wc.lpszClassName = L"AssGraphics.Transient.1";
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        require(RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+                L"Popup class unavailable");
+        hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, wc.lpszClassName, L"",
+                               WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, GetAncestor(anchor, GA_ROOT), nullptr,
+                               module(), this);
+        wincheck(hwnd != nullptr, L"Popup creation failed");
+        wincheck(SetPropW(hwnd, popup_property, this), L"Popup identity failed");
+        header = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 1, 1, hwnd,
+                                 nullptr, module(), nullptr);
+        SendMessageW(header, WM_SETFONT, reinterpret_cast<WPARAM>(context->font(0, true, dpi(anchor))), TRUE);
+        list = std::make_unique<List>(context);
+        list->id = id;
+        list->row_height = row;
+        list->flags = options & 7;
+        list->callback = list_event;
+        list->user = this;
+        list->popup = this;
+        list->create(hwnd, {0, 0, 1, 1}, horizontal);
+        for (auto parent = anchor; parent; parent = GetParent(parent))
+        {
+            ancestors.push_back(parent);
+            wincheck(SetWindowSubclass(parent, source_proc, reinterpret_cast<UINT_PTR>(this),
+                                       reinterpret_cast<DWORD_PTR>(this)),
+                     L"Popup source tracking failed");
+        }
+        popup_bindings.push_back(this);
+    }
+    void show(bool keys)
+    {
+        require(anchor && source_visible(), L"Popup anchor unavailable", E_ABORT);
+        if (active_popup && active_popup != this)
+            active_popup->close(AG_UI_DISMISS_CALLER, false);
+        if (open)
+        {
+            keyboard = keyboard || keys;
+            return;
+        }
+        previous_focus = GetFocus();
+        keyboard = keys;
+        entered = false;
+        transit = false;
+        position();
+        open = true;
+        active_popup = this;
+        for (auto object : context->objects)
+            if (object->tooltip)
+                SendMessageW(object->tooltip, TTM_ACTIVATE, FALSE, 0);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetFocus(editing ? object(editor)->hwnd : list->hwnd);
+        POINT point{};
+        GetCursorPos(&point);
+        if (PtInRect(&source_rect, point))
+            pointer(point);
+    }
+};
+static bool popup_route(MSG &m)
+{
+    if (m.message == WM_KEYDOWN && (m.wParam == VK_DOWN || m.wParam == VK_RETURN || m.wParam == VK_SPACE))
+        for (auto source : popup_bindings)
+            if (source->anchor == GetFocus())
+            {
+                source->last_keyboard = true;
+                if (m.wParam == VK_DOWN && !(source->flags & AG_UI_POPUP_CALLER_DOWN) &&
+                    !(GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000))
+                {
+                    if (!(m.lParam & (LPARAM(1) << 30)))
+                        source->show(true);
+                    return true;
+                }
+                break;
+            }
+    auto p = active_popup;
+    if (!p || !p->open)
+        return false;
+    if (m.message == WM_MOUSEMOVE || m.message == WM_NCMOUSEMOVE || m.message == WM_MOUSELEAVE ||
+        m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN || m.message == WM_MBUTTONDOWN ||
+        m.message == WM_MOUSEWHEEL)
+    {
+        POINT point{};
+        GetCursorPos(&point);
+        if (m.message == WM_MOUSEWHEEL)
+            point = {GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)};
+        if (m.message == WM_MOUSEMOVE || m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN ||
+            m.message == WM_MBUTTONDOWN)
+        {
+            point = {GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam)};
+            ClientToScreen(m.hwnd, &point);
+        }
+        const bool press =
+            m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN || m.message == WM_MBUTTONDOWN;
+        if (press && !PtInRect(&p->panel_rect, point) && !PtInRect(&p->source_rect, point))
+            p->close(AG_UI_DISMISS_OUTSIDE, false);
+        else if (!GetCapture())
+            p->pointer(point);
+        if (p->open && m.message == WM_MOUSEMOVE && PtInRect(&p->panel_rect, point) && IsWindow(m.hwnd))
+        {
+            // Footer buttons/header/edit are part of the same leave boundary.
+            // Track the actual descendant, including exits to another process.
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, m.hwnd, 0};
+            TrackMouseEvent(&track);
+        }
+        if (m.message == WM_MOUSEWHEEL && p->open && PtInRect(&p->panel_rect, point))
+        {
+            POINT client = point;
+            ScreenToClient(p->list->hwnd, &client);
+            RECT r{};
+            GetClientRect(p->list->hwnd, &r);
+            if (PtInRect(&r, client))
+                SendMessageW(p->list->hwnd, m.message, m.wParam, m.lParam);
+            return true;
+        }
+    }
+    if (!p->open)
+        return false;
+    if (m.message == WM_KEYDOWN && GetAncestor(GetFocus(), GA_ROOT) == p->hwnd)
+    {
+        if (m.wParam == VK_ESCAPE)
+        {
+            if (p->editing)
+            {
+                p->editing = false;
+                p->emit(AG_UI_POPUP_EDIT_CANCEL);
+                p->position();
+                SetFocus(p->list->hwnd);
+            }
+            else
+                p->close(AG_UI_DISMISS_ESCAPE, true);
+            return true;
+        }
+        if ((m.wParam == VK_RETURN || m.wParam == VK_SPACE) && GetFocus() == p->list->hwnd)
+        {
+            if (!(m.lParam & (LPARAM(1) << 30)) && p->list->selected)
+                p->emit(AG_UI_POPUP_CHOSEN, 0, p->list->selected);
+            return true;
+        }
+        if (m.wParam == VK_RETURN && p->editing && GetFocus() == object(p->editor)->hwnd)
+        {
+            if (!(m.lParam & (LPARAM(1) << 30)))
+                p->emit(AG_UI_POPUP_EDIT_ACCEPT);
+            return true;
+        }
+        if (m.wParam == VK_TAB)
+        {
+            IsDialogMessageW(p->hwnd, &m);
+            return true;
+        }
+        if (m.wParam == VK_RETURN)
+        {
+            wchar_t name[32]{};
+            GetClassNameW(GetFocus(), name, 32);
+            if (!_wcsicmp(name, L"Button"))
+            {
+                if (!(m.lParam & (LPARAM(1) << 30)))
+                    SendMessageW(GetFocus(), BM_CLICK, 0, 0);
+                return true;
+            }
+        }
+    }
+    // WM_CHAR after a consumed key must never insert a newline/space into list
+    // navigation or leak a dialogue action to the owner.
+    if (m.message == WM_CHAR && GetAncestor(GetFocus(), GA_ROOT) == p->hwnd &&
+        (m.wParam == VK_ESCAPE || m.wParam == VK_RETURN || m.wParam == VK_TAB ||
+         (m.wParam == VK_SPACE && GetFocus() == p->list->hwnd)))
+        return true;
+    return false;
+}
+static bool popup_clipboard(MSG &m, HWND target)
+{
+    for (auto p : popup_bindings)
+    {
+        if (p->anchor != target || !IsWindowEnabled(target) || !IsWindowVisible(target))
+            continue;
+        const auto flag = m.wParam == 'V' ? AG_UI_LIST_POINTER_PASTE : AG_UI_LIST_CLIPBOARD;
+        if (!(p->flags & flag))
+            return false;
+        if (!(m.lParam & (LPARAM(1) << 30)))
+            p->emit(m.wParam == 'V' ? AG_UI_POPUP_PASTE : AG_UI_POPUP_COPY, 0, p->list->current);
+        return true;
+    }
+    return false;
+}
+} // namespace
+bool ui_tooltips_suppressed(Object *source) noexcept
+{
+    return active_popup && active_popup->open && active_popup->context == source->context;
+}
+} // namespace ag
+ag_result ag_ui_popup_create(ag_handle c, ag_handle anchor, uint64_t id, float width, float row,
+                             uint32_t flags, ag_ui_popup_fn callback, void *user, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            output(out);
+            auto context = get<Context>(c, Kind::Context);
+            context->ui();
+            auto source = object(anchor);
+            source->ui();
+            require(IsWindow(source->hwnd) && source->thread == context->thread && finite(width) &&
+                        width >= 80 && width <= 1600 && finite(row) && row >= 24 && row <= 256 &&
+                        !(flags & ~31u),
+                    L"Invalid popup options");
+            auto p = std::make_unique<Popup>(context);
+            p->id = id;
+            p->callback = callback;
+            p->user = user;
+            p->create(source, width, row, flags);
+            *out = p.release();
+        });
+}
+ag_result ag_ui_popup_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t count, uint64_t selected,
+                           uint64_t generation, const wchar_t *header, const ag_ui_popup_action *actions,
+                           uint32_t action_count)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Popup>(h, Kind::UiPopup);
+            p->mutable_session();
+            require(action_count <= 3 && (!action_count || actions), L"Invalid popup actions");
+            std::array<std::wstring, 3> labels;
+            std::array<uint64_t, 3> ids{};
+            for (uint32_t i = 0; i < action_count; ++i)
+            {
+                require(actions[i].id && actions[i].label, L"Invalid popup action");
+                for (uint32_t j = 0; j < i; ++j)
+                    require(actions[i].id != ids[j], L"Duplicate action identity");
+                labels[i] = actions[i].label;
+                ids[i] = actions[i].id;
+            }
+            // Validate/copy rows before disturbing the active generation.
+            check(ag_ui_list_bind(p->list.get(), rows, count, selected, generation),
+                  L"Popup row binding failed");
+            if (p->generation != generation)
+                p->close(AG_UI_DISMISS_REBIND, false);
+            p->generation = generation;
+            p->list->current = selected;
+            p->action_count = action_count;
+            p->action_ids = ids;
+            SetWindowTextW(p->header, header ? header : L"");
+            for (uint32_t i = 0; i < action_count; ++i)
+            {
+                if (!p->buttons[i])
+                {
+                    ag_control_desc d{};
+                    d.kind = AG_BUTTON;
+                    d.id = i;
+                    d.text = L"";
+                    d.bounds = {0, 0, 1, 1};
+                    check(ag_control_create(p->context, p->hwnd, &d, Popup::button_event, p, &p->buttons[i]),
+                          L"Popup action failed");
+                    check(ag_control_style(p->buttons[i], AG_STYLE_FLAT), L"Popup action theme failed");
+                }
+                check(ag_control_text_set(p->buttons[i], labels[i].c_str()), L"Popup action label failed");
+            }
+            p->position();
+        });
+}
+ag_result ag_ui_popup_show(ag_handle h, uint32_t keyboard)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Popup>(h, Kind::UiPopup);
+            p->mutable_session();
+            require(keyboard <= 2, L"Invalid popup activation");
+            p->show(keyboard == 2 ? p->last_keyboard : keyboard != 0);
+        });
+}
+ag_result ag_ui_popup_close(ag_handle h)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Popup>(h, Kind::UiPopup);
+            p->mutable_session();
+            p->close(AG_UI_DISMISS_CALLER, true);
+        });
+}
+ag_result ag_ui_popup_edit(ag_handle h, const wchar_t *text, uint32_t visible, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            require(out && text && visible <= 1, L"Invalid popup editor");
+            *out = nullptr;
+            auto p = get<Popup>(h, Kind::UiPopup);
+            p->mutable_session();
+            if (!p->editor)
+            {
+                ag_control_desc d{};
+                d.kind = AG_EDIT;
+                d.bounds = {0, 0, 1, 1};
+                d.text = L"";
+                check(ag_control_create(p->context, p->hwnd, &d, nullptr, nullptr, &p->editor),
+                      L"Popup editor failed");
+            }
+            check(ag_control_text_set(p->editor, text), L"Popup editor text failed");
+            p->editing = visible != 0;
+            p->keyboard = p->keyboard || p->editing;
+            p->position();
+            if (p->open && visible)
+                SetFocus(object(p->editor)->hwnd);
+            *out = p->editor;
+        });
+}
+namespace ag
+{
+namespace
+{
+struct Swatch final : Object
+{
+    HWND parent{};
+    std::unique_ptr<Popup> popup;
+    uint64_t id{}, generation{};
+    uint64_t settlement{};
+    uint32_t srgb{};
+    int32_t selected{-1};
+    bool disclosure{}, busy{}, silent{}, accepted{};
+    ag_ui_control_fn callback{};
+    void *user{};
+    Swatch(Context *c) : Object(Kind::UiSwatch, c) {}
+    ~Swatch()
+    {
+        callback = nullptr;
+        popup.reset();
+        if (IsWindow(parent))
+            RemoveWindowSubclass(parent, parent_proc, reinterpret_cast<UINT_PTR>(this));
+        if (IsWindow(hwnd))
+            DestroyWindow(hwnd);
+    }
+    bool callback_active() const override
+    {
+        return busy;
+    }
+    void emit(uint32_t event_kind, int32_t index)
+    {
+        if (silent || !callback || busy)
+            return;
+        UiCallbackScope source(this);
+        ag_ui_control_event e{sizeof(e), 1, event_kind, index, id, generation, 0};
+        busy = true;
+        struct Reset
+        {
+            bool &b;
+            ~Reset()
+            {
+                b = false;
+            }
+        } reset{busy};
+        callback(user, &e);
+    }
+    static void __cdecl palette_event(void *user, const ag_ui_popup_event *e)
+    {
+        auto p = static_cast<Swatch *>(user);
+        if (e->generation != p->generation || p->silent)
+            return;
+        if (e->kind == AG_UI_POPUP_CHOSEN && e->row_id)
+        {
+            p->accepted = true;
+            // Close after the popup callback returns; destruction/rebinding is
+            // guarded during callback. A private posted settlement is generation-free
+            // because no payload or caller pointer survives a native HWND retirement.
+            p->emit(AG_UI_COMMIT, int32_t(e->row_id - 1));
+            wincheck(PostMessageW(p->hwnd, WM_APP + 0x3b1, WPARAM(++p->settlement), 0),
+                     L"Swatch settlement enqueue failed");
+        }
+        if (e->kind == AG_UI_POPUP_DISMISSED && !std::exchange(p->accepted, false))
+            p->emit(AG_UI_CANCEL, p->selected);
+    }
+    static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) noexcept
+    {
+        auto p = reinterpret_cast<Swatch *>(data);
+        if (m == WM_APP + 0x3b1)
+        {
+            if (uint64_t(w) == p->settlement && p->popup && p->popup->open)
+                p->popup->close(AG_UI_DISMISS_CALLER, true);
+            return 0;
+        }
+        if (m == WM_NCDESTROY)
+        {
+            RemoveWindowSubclass(h, proc, reinterpret_cast<UINT_PTR>(p));
+            p->hwnd = nullptr;
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
+    void draw(const DRAWITEMSTRUCT &item)
+    {
+        auto dc = item.hDC;
+        const int saved = SaveDC(dc);
+        auto bg = context->theme.background;
+        SetDCBrushColor(dc, RGB(BYTE(bg.r * 255), BYTE(bg.g * 255), BYTE(bg.b * 255)));
+        FillRect(dc, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        const auto color = RGB((srgb >> 16) & 255, (srgb >> 8) & 255, srgb & 255);
+        SetDCBrushColor(dc, color);
+        SetDCPenColor(dc, ((srgb >> 16 & 255) * 299 + (srgb >> 8 & 255) * 587 + (srgb & 255) * 114) > 128000
+                              ? RGB(0, 0, 0)
+                              : RGB(255, 255, 255));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        const int radius = MulDiv(13, dpi(hwnd), 96), cx = (item.rcItem.left + item.rcItem.right) / 2,
+                  cy = (item.rcItem.top + item.rcItem.bottom) / 2;
+        Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
+        if (disclosure)
+        {
+            auto fg = context->theme.foreground;
+            SetDCPenColor(dc, RGB(BYTE(fg.r * 255), BYTE(fg.g * 255), BYTE(fg.b * 255)));
+            int x = item.rcItem.right - MulDiv(3, dpi(hwnd), 96);
+            MoveToEx(dc, x - 4, cy - 1, nullptr);
+            LineTo(dc, x - 2, cy + 1);
+            LineTo(dc, x, cy - 1);
+        }
+        if (item.itemState & ODS_FOCUS)
+            DrawFocusRect(dc, &item.rcItem);
+        RestoreDC(dc, saved);
+    }
+    static LRESULT CALLBACK parent_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) noexcept
+    {
+        auto p = reinterpret_cast<Swatch *>(data);
+        try
+        {
+            if (p->hwnd && m == WM_DRAWITEM && l &&
+                reinterpret_cast<DRAWITEMSTRUCT *>(l)->hwndItem == p->hwnd)
+            {
+                p->draw(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
+                return TRUE;
+            }
+            if (p->hwnd && m == WM_COMMAND && reinterpret_cast<HWND>(l) == p->hwnd && HIWORD(w) == BN_CLICKED)
+            {
+                if (p->popup->open)
+                    p->popup->close(AG_UI_DISMISS_CALLER, true);
+                else
+                {
+                    p->accepted = false;
+                    p->popup->show(true);
+                }
+                return 0;
+            }
+            if (m == WM_NCDESTROY)
+            {
+                RemoveWindowSubclass(h, parent_proc, reinterpret_cast<UINT_PTR>(p));
+                p->parent = nullptr;
+            }
+        }
+        catch (...)
+        {
+            error = L"Swatch event failed";
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
+};
+} // namespace
+} // namespace ag
+ag_result ag_ui_swatch_create(ag_handle c, void *parent, ag_rect bounds, uint64_t id,
+                              ag_ui_control_fn callback, void *user, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            output(out);
+            auto context = get<Context>(c, Kind::Context);
+            context->ui();
+            auto owner = static_cast<HWND>(parent);
+            require(IsWindow(owner) && GetWindowThreadProcessId(owner, nullptr) == GetCurrentThreadId(),
+                    L"Invalid swatch parent");
+            auto p = std::make_unique<Swatch>(context);
+            p->parent = owner;
+            p->id = id;
+            p->callback = callback;
+            p->user = user;
+            p->layout_bounds = bounds;
+            p->has_bounds = true;
+            auto r = pixels(bounds, dpi(owner));
+            p->hwnd = CreateWindowExW(0, L"BUTTON", L"Colour",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, r.left, r.top,
+                                      r.right - r.left, r.bottom - r.top, owner, nullptr, module(), nullptr);
+            wincheck(p->hwnd != nullptr, L"Swatch button creation failed");
+            wincheck(SetWindowSubclass(p->hwnd, Swatch::proc, reinterpret_cast<UINT_PTR>(p.get()),
+                                       reinterpret_cast<DWORD_PTR>(p.get())),
+                     L"Swatch input failed");
+            wincheck(SetWindowSubclass(owner, Swatch::parent_proc, reinterpret_cast<UINT_PTR>(p.get()),
+                                       reinterpret_cast<DWORD_PTR>(p.get())),
+                     L"Swatch drawing failed");
+            p->popup = std::make_unique<Popup>(context);
+            p->popup->id = id;
+            p->popup->callback = Swatch::palette_event;
+            p->popup->user = p.get();
+            p->popup->horizontal = true;
+            p->popup->create(p.get(), 180, 36, AG_UI_POPUP_BELOW);
+            *out = p.release();
+        });
+}
+ag_result ag_ui_swatch_bind(ag_handle h, uint32_t srgb, const wchar_t *name, const ag_ui_swatch_item *items,
+                            uint32_t count, int32_t selected, uint64_t generation, uint32_t disclosure)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Swatch>(h, Kind::UiSwatch);
+            p->ui();
+            require(!p->busy && !p->popup->busy, L"Defer swatch binding", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!(srgb & 0xff000000) && name && count && count <= 16 && items && selected >= -1 &&
+                        selected < int32_t(count) && disclosure <= 1,
+                    L"Invalid swatch binding");
+            std::vector<ag_ui_list_row> rows;
+            std::vector<uint32_t> colors;
+            rows.reserve(count);
+            colors.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                require(items[i].name && !(items[i].srgb & 0xff000000) && !items[i].reserved,
+                        L"Invalid swatch item");
+                rows.push_back({i + 1, items[i].name, L"", 0, 0});
+                colors.push_back(items[i].srgb);
+            }
+            p->silent = true;
+            ++p->settlement;
+            struct Reset
+            {
+                bool &b;
+                ~Reset()
+                {
+                    b = false;
+                }
+            } reset{p->silent};
+            p->popup->close(AG_UI_DISMISS_REBIND, false);
+            p->popup->generation = generation;
+            p->popup->list->palette = std::move(colors);
+            check(ag_ui_list_bind(p->popup->list.get(), rows.data(), count, selected < 0 ? 0 : selected + 1,
+                                  generation),
+                  L"Swatch choices failed");
+            p->popup->list->current = selected < 0 ? 0 : selected + 1;
+            p->popup->width = float(count * 36 + 8);
+            p->srgb = srgb;
+            p->selected = selected;
+            p->generation = generation;
+            p->disclosure = disclosure != 0;
+            p->accepted = false;
+            SetWindowTextW(p->hwnd, name);
+            InvalidateRect(p->hwnd, nullptr, TRUE);
+        });
+}
