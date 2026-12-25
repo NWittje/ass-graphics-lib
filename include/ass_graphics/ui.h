@@ -86,7 +86,9 @@ extern "C"
         AG_UI_FIELD_UPPERCASE = 1,
         AG_UI_FIELD_ALPHANUMERIC = 2
     };
-    /* AG_EDIT only. cells=3/4: one native Rich Edit field with square separators.
+    /* AG_EDIT only. cells=3/4: one native Rich Edit field with centred glyphs and
+       persistent square separators. ALIGN_CENTER/RIGHT place the fixed cell strip,
+       independent of text length. B61214: tested outer sizes158x42 (4),116x42 (3) DIP.
        cells=0: ordinary single-line printable ASCII excluding '|', no application
        length cap (native LONG_MAX-1 resource limit). Whole invalid insertion is
        rejected, not truncated. Empty is valid. Native selection/clipboard remain.

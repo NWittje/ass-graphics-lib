@@ -2,6 +2,14 @@
 // parent routing, font cache and silent setters; no second editing model exists.
 namespace ag
 {
+ControlExtension::~ControlExtension()
+{
+    for (auto window : grid_windows)
+        if (IsWindow(window))
+            DestroyWindow(window);
+    if (disclosure_pen)
+        DeleteObject(disclosure_pen);
+}
 void ControlExtension::emit(uint32_t kind)
 {
     if (!callback || busy)
@@ -21,7 +29,7 @@ void ControlExtension::emit(uint32_t kind)
 }
 void ControlExtension::label()
 {
-    auto text = imported ? imported_label : numeric_text(owner->value(), 0) + L"%";
+    auto text = imported ? imported_label : std::to_wstring(std::lround(owner->value())) + L"%";
     if (!label_cached || text != display_cache)
     {
         wincheck(SetWindowTextW(owner->value_label, text.c_str()), L"Slider label update failed");
@@ -127,6 +135,125 @@ bool ControlExtension::insertion(std::wstring_view text) const
         uint64_t(length) - std::min<uint64_t>(length, selection.cpMax - selection.cpMin) + text.size();
     return total < LONG_MAX && (!cells || total <= cells);
 }
+LRESULT CALLBACK ControlExtension::grid_proc(HWND h, UINT message, WPARAM w, LPARAM l) noexcept
+{
+    auto self = reinterpret_cast<ControlExtension *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (message == WM_NCCREATE)
+    {
+        self = static_cast<ControlExtension *>(reinterpret_cast<CREATESTRUCTW *>(l)->lpCreateParams);
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (message == WM_NCHITTEST)
+        return HTTRANSPARENT;
+    if (message == WM_NCDESTROY && self)
+    {
+        for (auto &window : self->grid_windows)
+            if (window == h)
+                window = nullptr;
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+    }
+    if (message == WM_ERASEBKGND)
+        return 1;
+    if (message == WM_GETDLGCODE)
+        return DLGC_STATIC;
+    if (message == WM_PAINT && self)
+    {
+        PAINTSTRUCT paint{};
+        const auto dc = BeginPaint(h, &paint);
+        RECT r{};
+        GetClientRect(h, &r);
+        const auto color = self->owner->context->theme.muted;
+        SetDCBrushColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
+        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        EndPaint(h, &paint);
+        return 0;
+    }
+    return DefWindowProcW(h, message, w, l);
+}
+void ControlExtension::layout_grid()
+{
+    // Thin non-interactive child strips survive Rich Edit's direct selection/
+    // caret repainting. Painting dividers only after WM_PAINT is insufficient.
+    if (!cells)
+    {
+        for (auto &h : grid_windows)
+        {
+            if (IsWindow(h))
+                DestroyWindow(h);
+            h = nullptr;
+        }
+        return;
+    }
+    static const bool registered = []
+    {
+        WNDCLASSW wc{};
+        wc.hInstance = module();
+        wc.lpfnWndProc = grid_proc;
+        wc.lpszClassName = L"AssGraphics.FieldGrid.1";
+        wc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+        return RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+    }();
+    require(registered, L"Native field grid class unavailable");
+    auto style = GetWindowLongPtrW(owner->hwnd, GWL_STYLE);
+    if (!(style & WS_CLIPCHILDREN))
+        SetWindowLongPtrW(owner->hwnd, GWL_STYLE, style | WS_CLIPCHILDREN);
+    const auto thickness = std::max(1, MulDiv(1, dpi(owner->hwnd), 96));
+    for (size_t i = 0; i < grid_windows.size(); ++i)
+    {
+        const bool active = i < cells + 1 || i >= 5;
+        if (!active)
+        {
+            if (grid_windows[i])
+                ShowWindow(grid_windows[i], SW_HIDE);
+            continue;
+        }
+        if (!grid_windows[i])
+        {
+            grid_windows[i] =
+                CreateWindowExW(0, L"AssGraphics.FieldGrid.1", L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                                0, 0, 1, 1, owner->hwnd, nullptr, module(), this);
+            wincheck(grid_windows[i] != nullptr, L"Native field grid creation failed");
+        }
+        RECT r = grid_bounds;
+        if (i < 5)
+        {
+            r.left = std::min(grid_bounds.right - thickness, grid_bounds.left + int(i) * cell_extent);
+            r.right = r.left + thickness;
+        }
+        else
+        {
+            r.top = i == 5 ? grid_bounds.top : grid_bounds.bottom - thickness;
+            r.bottom = r.top + thickness;
+        }
+        RECT old{};
+        GetWindowRect(grid_windows[i], &old);
+        MapWindowPoints(nullptr, owner->hwnd, reinterpret_cast<POINT *>(&old), 2);
+        if (!EqualRect(&r, &old))
+            MoveWindow(grid_windows[i], r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+        ShowWindow(grid_windows[i], SW_SHOWNA);
+    }
+}
+void ControlExtension::paint_grid(HDC dc)
+{
+    if (!cells)
+        return;
+    const auto saved = SaveDC(dc);
+    const auto color = owner->context->theme.muted;
+    SetDCBrushColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
+    const auto thickness = std::max(1, MulDiv(1, dpi(owner->hwnd), 96));
+    for (uint32_t i = 0; i <= cells; ++i)
+    {
+        const auto x = std::min(grid_bounds.right - thickness, grid_bounds.left + int(i) * cell_extent);
+        RECT r{x, grid_bounds.top, x + thickness, grid_bounds.bottom};
+        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+    RECT top = grid_bounds, bottom = grid_bounds;
+    top.bottom = top.top + thickness;
+    bottom.top = bottom.bottom - thickness;
+    FillRect(dc, &top, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    FillRect(dc, &bottom, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    RestoreDC(dc, saved);
+}
 void ControlExtension::format_field()
 {
     if (!cells || formatting || !IsWindow(owner->hwnd))
@@ -161,11 +288,24 @@ void ControlExtension::format_field()
     } resume{document.Get()};
     RECT client{};
     GetClientRect(owner->hwnd, &client);
-    const int cell = std::max(1, int(client.bottom - client.top));
+    const int cell =
+        std::max(1, std::min(int(client.bottom - client.top), int(client.right - client.left) / int(cells)));
+    cell_extent = cell;
+    const int spare = std::max(0, int(client.right) - int(cells) * cell);
+    const int left = owner->style_flags & AG_STYLE_ALIGN_RIGHT    ? spare
+                     : owner->style_flags & AG_STYLE_ALIGN_CENTER ? spare / 2
+                                                                  : 0;
+    const int top = (int(client.bottom) - cell) / 2;
+    grid_bounds = {left, top, left + int(cells) * cell, top + cell};
     wchar_t text[5]{};
     GetWindowTextW(owner->hwnd, text, 5);
     CHARRANGE all{0, -1};
     SendMessageW(owner->hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&all));
+    PARAFORMAT2 paragraph{};
+    paragraph.cbSize = sizeof(paragraph);
+    paragraph.dwMask = PFM_ALIGNMENT | PFM_STARTINDENT | PFM_SPACEBEFORE;
+    paragraph.wAlignment = PFA_LEFT;
+    SendMessageW(owner->hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph));
     CHARFORMAT2W reset_spacing{};
     reset_spacing.cbSize = sizeof(reset_spacing);
     reset_spacing.dwMask = CFM_SPACING;
@@ -173,22 +313,57 @@ void ControlExtension::format_field()
     std::array<POINTL, 5> positions{};
     for (LONG i = 0; i <= LONG(wcslen(text)); ++i)
         SendMessageW(owner->hwnd, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&positions[i]), i);
+    const auto length = LONG(wcslen(text));
+    std::array<LONG, 4> widths{};
+    for (LONG i = 0; i < length; ++i)
+        widths[i] = positions[i + 1].x - positions[i].x;
+    ComPtr<ITextRange> range;
+    check(document->Range(0, 0, &range), L"Field metrics range unavailable");
+    LONG unused{}, native_top{}, native_bottom{};
+    const auto point_flags = tomStart | tomClientCoord | tomAllowOffClient;
+    auto top_hr = range->GetPoint(point_flags | TA_TOP, &unused, &native_top);
+    auto bottom_hr = range->GetPoint(point_flags | TA_BOTTOM, &unused, &native_bottom);
+    int line_height = native_bottom - native_top;
+    if (top_hr != S_OK || bottom_hr != S_OK || line_height <= 0)
+    {
+        auto dc = GetDC(owner->hwnd);
+        auto font = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(owner->hwnd, WM_GETFONT, 0, 0)));
+        TEXTMETRICW metrics{};
+        GetTextMetricsW(dc, &metrics);
+        line_height = metrics.tmHeight;
+        SelectObject(dc, font);
+        ReleaseDC(owner->hwnd, dc);
+        native_top = positions[0].y;
+    }
+    // Indent the first glyph, then track between glyph centres. Equal advances
+    // alone put every glyph against the left divider of a proportional-font cell.
+    const auto desired_left = left + (cell - (length ? widths[0] : 0)) / 2;
+    const auto desired_top = top + std::max(0, (cell - line_height) / 2);
+    paragraph.dxStartIndent = MulDiv(desired_left - positions[0].x, 1440, dpi(owner->hwnd));
+    paragraph.dySpaceBefore = MulDiv(std::max(0, int(desired_top - native_top)), 1440, dpi(owner->hwnd));
+    SendMessageW(owner->hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&paragraph));
     // Native glyph advances include Rich Edit's actual typography and fallback.
     // GDI's WM_GETFONT metrics do not necessarily describe that same advance.
     for (LONG i = 0; text[i]; ++i)
     {
-        const auto advance = positions[i + 1].x - positions[i].x;
+        const auto origin = left + int(i) * cell + (cell - widths[i]) / 2;
+        const auto next = i + 1 < length         ? left + int(i + 1) * cell + (cell - widths[i + 1]) / 2
+                          : length < LONG(cells) ? left + int(i + 1) * cell + cell / 2
+                                                 : origin + widths[i];
         CHARRANGE character{i, i + 1};
         SendMessageW(owner->hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&character));
         CHARFORMAT2W format{};
         format.cbSize = sizeof(format);
         format.dwMask = CFM_SPACING;
-        format.sSpacing = SHORT(std::clamp(MulDiv(cell - advance, 1440, dpi(owner->hwnd)), -32768, 32767));
+        format.sSpacing =
+            SHORT(std::clamp(MulDiv(next - origin - widths[i], 1440, dpi(owner->hwnd)), -32768, 32767));
         SendMessageW(owner->hwnd, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format));
     }
     SendMessageW(owner->hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
-    SendMessageW(owner->hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
-    InvalidateRect(owner->hwnd, nullptr, TRUE);
+    POINT fixed_scroll{};
+    SendMessageW(owner->hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&fixed_scroll));
+    layout_grid();
+    RedrawWindow(owner->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 void ControlExtension::hover_end()
 {
@@ -223,13 +398,25 @@ void ControlExtension::draw_icon(DRAWITEMSTRUCT &item)
     }
     else
     {
-        const auto color = owner->context->theme.foreground;
-        SetDCPenColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
-        SelectObject(dc, GetStockObject(DC_PEN));
+        const auto color =
+            item.itemState & ODS_DISABLED ? owner->context->theme.muted : owner->context->theme.foreground;
+        const auto rgb = RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255));
+        if (!disclosure_pen || disclosure_dpi != UINT(scale) || disclosure_color != rgb)
+        {
+            auto replacement = CreatePen(PS_SOLID, std::max(1, MulDiv(3, scale, 192)), rgb);
+            wincheck(replacement != nullptr, L"Selector chevron pen unavailable");
+            if (disclosure_pen)
+                DeleteObject(disclosure_pen);
+            disclosure_pen = replacement;
+            disclosure_dpi = scale;
+            disclosure_color = rgb;
+        }
+        SelectObject(dc, disclosure_pen);
         int x = item.rcItem.right - MulDiv(12, scale, 96), y = (item.rcItem.top + item.rcItem.bottom) / 2;
-        MoveToEx(dc, x - 4, y - 2, nullptr);
-        LineTo(dc, x, y + 2);
-        LineTo(dc, x + 4, y - 2);
+        const auto dx = MulDiv(5, scale, 96), dy = MulDiv(3, scale, 96);
+        MoveToEx(dc, x - dx, y - dy, nullptr);
+        LineTo(dc, x, y + dy);
+        LineTo(dc, x + dx, y - dy);
     }
     RestoreDC(dc, saved);
 }
@@ -351,27 +538,10 @@ bool ControlExtension::message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
             format_field();
             return true;
         }
-        if ((m == WM_PAINT || m == WM_PRINTCLIENT) && cells)
+        if (m == WM_PRINTCLIENT && cells)
         {
             result = DefSubclassProc(h, m, w, l);
-            auto dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : GetDC(h);
-            auto saved = SaveDC(dc);
-            RECT client{};
-            GetClientRect(h, &client);
-            auto c = owner->context->theme.muted;
-            SetDCPenColor(dc, RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)));
-            SelectObject(dc, GetStockObject(DC_PEN));
-            int cell = client.bottom - client.top;
-            POINTL origin{};
-            SendMessageW(h, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&origin), 0);
-            for (uint32_t i = 1; i < cells; ++i)
-            {
-                MoveToEx(dc, origin.x + int(i) * cell, 0, nullptr);
-                LineTo(dc, origin.x + int(i) * cell, cell);
-            }
-            RestoreDC(dc, saved);
-            if (m == WM_PAINT)
-                ReleaseDC(h, dc);
+            paint_grid(reinterpret_cast<HDC>(w));
             return true;
         }
     }
@@ -517,6 +687,17 @@ ag_result ag_ui_field_configure(ag_handle h, uint32_t cells, uint32_t flags)
                 SetWindowTextW(p->hwnd, text.c_str());
                 --p->silent_text;
                 require(false, L"Native field mode unavailable");
+            }
+            if (!cells)
+            {
+                x.layout_grid();
+                PARAFORMAT2 reset{};
+                reset.cbSize = sizeof(reset);
+                reset.dwMask = PFM_STARTINDENT | PFM_SPACEBEFORE;
+                reset.dxStartIndent = 0;
+                reset.dySpaceBefore = 0;
+                SendMessageW(p->hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&reset));
+                p->text_alignment(p->style_flags);
             }
             x.field = true;
             SendMessageW(p->hwnd, EM_AUTOURLDETECT, FALSE, 0);

@@ -489,10 +489,17 @@ struct ControlExtension
     bool original_imported{},has_preview{},label_cached{};
     double last_preview{};
     std::wstring imported_label, original_label, display_cache;
+    std::array<HWND,7> grid_windows{};
+    RECT grid_bounds{};
+    int cell_extent{};
+    HPEN disclosure_pen{};
+    UINT disclosure_dpi{};
+    COLORREF disclosure_color{CLR_INVALID};
     uint64_t generation{};
     ag_ui_control_fn callback{};
     void *user{};
     explicit ControlExtension(Control *p) : owner(p) {}
+    ~ControlExtension();
     void emit(uint32_t kind);
     void cancel();
     void begin();
@@ -501,6 +508,9 @@ struct ControlExtension
     void label();
     void layout();
     void format_field();
+    void layout_grid();
+    void paint_grid(HDC);
+    static LRESULT CALLBACK grid_proc(HWND,UINT,WPARAM,LPARAM) noexcept;
     bool valid(std::wstring_view text) const;
     bool insertion(std::wstring_view text) const;
     void hover_end();
@@ -2693,14 +2703,15 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                                                                                             : SS_LEFT);
             else if (p->text_control())
             {
+                const bool segmented=p->extension&&p->extension->field&&p->extension->cells;
                 // A chrome-only change must not temporarily select the document
                 // or alter paragraph formatting (including during native input).
-                if ((flags ^ p->style_flags) & (AG_STYLE_ALIGN_CENTER | AG_STYLE_ALIGN_RIGHT))
+                if (!segmented && ((flags ^ p->style_flags) & (AG_STYLE_ALIGN_CENTER | AG_STYLE_ALIGN_RIGHT)))
                     p->text_alignment(flags);
 
                 style =
-                    (style & ~LONG_PTR(ES_CENTER | ES_RIGHT)) | (flags & AG_STYLE_ALIGN_RIGHT    ? ES_RIGHT
-                                                                 : flags & AG_STYLE_ALIGN_CENTER ? ES_CENTER
+                    (style & ~LONG_PTR(ES_CENTER | ES_RIGHT)) | (!segmented && (flags & AG_STYLE_ALIGN_RIGHT)    ? ES_RIGHT
+                                                                 : !segmented && (flags & AG_STYLE_ALIGN_CENTER) ? ES_CENTER
                                                                                                  : ES_LEFT);
             }
             else
@@ -2723,6 +2734,7 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
             SetWindowLongPtrW(p->hwnd, GWL_STYLE, style);
             SetWindowPos(p->hwnd, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if(p->extension&&p->extension->field&&p->extension->cells)p->extension->format_field();
             if (console_changed)
             {
                 const bool console = (flags & AG_STYLE_TEXT_CONSOLE) != 0;
