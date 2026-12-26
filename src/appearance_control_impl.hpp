@@ -502,7 +502,7 @@ void Control::appearance_changed()
     appearance_layout();
     Object::appearance_changed();
 }
-bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
+bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source, bool present)
 {
     if (!presentation)
         return false;
@@ -512,19 +512,44 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
         return false;
     if (n.paint_hold || n.slider_layout)
         return true;
+    auto &a = n.profile;
+    const auto colors = appearance_colors();
+    const UINT device_dpi = dpi(hwnd);
+    const float s = device_dpi / 96.f;
+    const bool selected = style_flags & AG_STYLE_SELECTED;
+    const bool focus = source.hwndItem == hwnd && ((source.itemState & ODS_FOCUS) || GetFocus() == hwnd);
+    const uint32_t surface = type == AG_BUTTON ? ui_surface(this) : 0;
+    const auto outer = surface == AG_UI_SURFACE_WORK          ? a.workspace
+                       : surface == AG_UI_SURFACE_INVERSE     ? a.inverse
+                       : surface == AG_UI_SURFACE_MENU_HEADER ? a.menu_header
+                       : surface == AG_UI_SURFACE_MENU_FOOTER ? a.menu_footer
+                                                              : a.surface;
+    const bool cacheable = type == AG_BUTTON && outer.a == 1;
+    const std::array<ag_color, 5> inks{colors.background, colors.text, colors.secondary, colors.border,
+                                       colors.focus};
+    const auto same_ink = [](ag_color a, ag_color b)
+    { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
+    if (!present && !cacheable)
+        return true;
+    if (cacheable && n.button_image && EqualRect(&n.button_bounds, &source.rcItem) &&
+        n.button_dpi == device_dpi && n.button_surface == surface && n.button_focus == focus &&
+        n.button_selected == selected &&
+        std::equal(inks.begin(), inks.end(), n.button_colors.begin(), same_ink))
+    {
+        if (present)
+            ui_present(n, source.hDC, source.rcItem);
+        return true;
+    }
     UiPaintBuffer buffer(this, source.hDC, source.rcItem);
     auto item = source;
     item.hDC = buffer.dc();
-    auto &a = n.profile;
-    auto colors = appearance_colors();
-    const float s = dpi(hwnd) / 96.f;
     RECT box = item.rcItem;
     if (item.hwndItem == value_label)
     {
         ui_fill(this, item.hDC, box, colors.background);
         ui_text(this, item.hDC, box, n.value_text, AG_UI_FONT_VALUE, colors.text, AG_UI_ALIGN_RIGHT, false,
                 false);
-        buffer.finish();
+        buffer.finish(present);
         return true;
     }
     for (uint32_t i = 0; i < 5; ++i)
@@ -534,13 +559,11 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
             const bool current = std::abs(value() - n.label_values[i]) < .000001;
             ui_text(this, item.hDC, box, n.labels[i], AG_UI_FONT_SECONDARY,
                     current ? a.accent : colors.secondary, AG_UI_ALIGN_CENTER, current, false);
-            buffer.finish();
+            buffer.finish(present);
             return true;
         }
     if (item.hwndItem != hwnd)
         return false;
-    const bool selected = style_flags & AG_STYLE_SELECTED;
-    const bool focus = (item.itemState & ODS_FOCUS) || GetFocus() == hwnd;
     if (type == AG_SLIDER)
     {
         RECT thumb{};
@@ -570,7 +593,7 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
                         IsWindowEnabled(hwnd) ? a.thumb_border : a.disabled_text, stroke);
         }
         draw.finish();
-        buffer.finish();
+        buffer.finish(present);
         return true;
     }
     if (type == AG_LABEL && !n.icon && !n.style.disclosure)
@@ -586,7 +609,7 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
                                                                      : AG_UI_ALIGN_LEFT;
         ui_text(this, item.hDC, content, n.caption, n.style.font_role, colors.text, alignment, selected,
                 n.style.flags & AG_UI_AP_ELLIPSIS, !(n.style.flags & AG_UI_AP_ELLIPSIS));
-        buffer.finish();
+        buffer.finish(present);
         return true;
     }
     UiPaintSession draw(this, item.hDC, box);
@@ -678,7 +701,17 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
         ui_text(this, item.hDC, content, n.caption, n.style.font_role, colors.text, alignment, selected,
                 n.style.flags & AG_UI_AP_ELLIPSIS, type == AG_LABEL && !(n.style.flags & AG_UI_AP_ELLIPSIS));
     }
-    buffer.finish();
+    buffer.finish(present);
+    if (cacheable)
+    {
+        n.button_bounds = source.rcItem;
+        n.button_colors = inks;
+        n.button_dpi = device_dpi;
+        n.button_surface = surface;
+        n.button_focus = focus;
+        n.button_selected = selected;
+        n.button_image = true;
+    }
     return true;
 }
 void Control::appearance_metrics(const wchar_t *text, float width, ag_ui_metrics &m)

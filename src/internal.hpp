@@ -231,6 +231,11 @@ struct UiPresentation
     HDC paint_dc{};
     HBITMAP paint_bitmap{}, paint_original{};
     int paint_width{}, paint_height{};
+    bool button_image{};
+    RECT button_bounds{};
+    std::array<ag_color, 5> button_colors{};
+    UINT button_dpi{}, button_surface{};
+    bool button_focus{}, button_selected{};
     Object *owner{};
     uint32_t control_kind{};
     // Physical client coordinates from silent native setup, never paint-time probing.
@@ -263,6 +268,7 @@ void ui_circle(Object *, HDC, RECT, ag_color, ag_color, float);
 void ui_metrics_base(Object *, const wchar_t *, float, ag_ui_metrics &);
 void ui_invalidate(Object *, bool descendants = false);
 void ui_fill(Object *, HDC, RECT, ag_color);
+void ui_present(UiPresentation &, HDC, RECT);
 BOOL place_window(HWND, int, int, int, int);
 void show_child(HWND, bool);
 // Compose opaque custom pixels without exposing background before literal text.
@@ -281,7 +287,7 @@ class UiPaintBuffer
     {
         return state.paint_dc;
     }
-    void finish();
+    void finish(bool present = true);
 };
 ComPtr<ID2D1PathGeometry> ui_path_geometry(ag_handle, Context *);
 class UiPaintSession

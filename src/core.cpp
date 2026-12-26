@@ -47,9 +47,10 @@ BOOL place_window(HWND window, int x, int y, int width, int height)
     if (EqualRect(&current, &wanted))
         return TRUE;
     // Keep geometry immediate, but let one UI dispatch finish before painting.
-    // Containers retain valid child pixels; a small exposed strip must not
-    // discard the whole subtree. Custom leaves redraw their complete content.
-    const UINT copy = (style & WS_CLIPCHILDREN) ? 0 : SWP_NOCOPYBITS;
+    // Position-only moves keep valid pixels, including native edit contents.
+    // Changed leaf dimensions require a fresh complete image, not a stale crop.
+    const bool resized = current.right - current.left != width || current.bottom - current.top != height;
+    const UINT copy = resized && !(style & WS_CLIPCHILDREN) ? SWP_NOCOPYBITS : 0;
     return SetWindowPos(window, nullptr, x, y, width, height,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE | copy);
 }

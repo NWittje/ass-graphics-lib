@@ -687,7 +687,7 @@ struct Control final : Object
     void appearance_layout();
     void appearance_text_layout();
     bool appearance_message(UINT, WPARAM, LPARAM, LRESULT &);
-    bool appearance_draw_item(const DRAWITEMSTRUCT &);
+    bool appearance_draw_item(const DRAWITEMSTRUCT &, bool present = true);
     UiPaint appearance_colors() const;
     LRESULT appearance_literal_set(const wchar_t *);
     static LRESULT CALLBACK appearance_aux_proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
@@ -1882,6 +1882,42 @@ ag_result ag_window_show(ag_handle h, uint32_t s)
         {
             auto p = get<Window>(h, Kind::Window);
             p->ui();
+            if (s && !(GetWindowLongPtrW(p->hwnd, GWL_STYLE) & WS_VISIBLE))
+            {
+                // Prepare only button pixels that can be seen on reveal. No
+                // native show/input callback or graphics snapshot is dispatched.
+                for (auto node : p->context->objects)
+                {
+                    if (node->kind != Kind::Control || !node->presentation || !node->hwnd)
+                        continue;
+                    auto control = static_cast<Control *>(node);
+                    if (control->type != AG_BUTTON)
+                        continue;
+                    RECT visible{};
+                    if (!GetWindowRect(control->hwnd, &visible))
+                        continue;
+                    auto ancestor = control->hwnd;
+                    while (ancestor != p->hwnd)
+                    {
+                        const auto style = GetWindowLongPtrW(ancestor, GWL_STYLE);
+                        if ((style & (WS_CHILD | WS_VISIBLE)) != (WS_CHILD | WS_VISIBLE))
+                            break;
+                        ancestor = GetParent(ancestor);
+                        RECT clip{};
+                        if (!GetClientRect(ancestor, &clip))
+                            break;
+                        MapWindowPoints(ancestor, nullptr, reinterpret_cast<POINT *>(&clip), 2);
+                        if (!IntersectRect(&visible, &visible, &clip))
+                            break;
+                    }
+                    if (ancestor != p->hwnd || IsRectEmpty(&visible))
+                        continue;
+                    DRAWITEMSTRUCT item{};
+                    item.hwndItem = control->hwnd;
+                    GetClientRect(control->hwnd, &item.rcItem);
+                    control->appearance_draw_item(item, false);
+                }
+            }
             if (p->dialog_owner && !p->modeless)
             {
                 if (s && !p->owner_disabled)

@@ -44,6 +44,7 @@ UiPresentation::~UiPresentation()
 UiPaintBuffer::UiPaintBuffer(Object *o, HDC destination, RECT r)
     : state(*o->presentation), destination(destination), bounds(r)
 {
+    state.button_image = false;
     if (!state.paint_dc)
     {
         state.paint_dc = CreateCompatibleDC(destination);
@@ -79,10 +80,15 @@ UiPaintBuffer::~UiPaintBuffer()
     if (saved)
         RestoreDC(state.paint_dc, saved);
 }
-void UiPaintBuffer::finish()
+void UiPaintBuffer::finish(bool present)
 {
     RestoreDC(state.paint_dc, saved);
     saved = 0;
+    if (present)
+        ui_present(state, destination, bounds);
+}
+void ui_present(UiPresentation &state, HDC destination, RECT bounds)
+{
     const LONG left = std::max(0L, bounds.left), top = std::max(0L, bounds.top);
     if (bounds.right > left && bounds.bottom > top)
         wincheck(BitBlt(destination, left, top, bounds.right - left, bounds.bottom - top, state.paint_dc,
@@ -594,6 +600,8 @@ void ui_circle(Object *o, HDC dc, RECT r, ag_color a, ag_color b, float w)
 }
 void ui_invalidate(Object *o, bool descendants)
 {
+    if (o->presentation)
+        o->presentation->button_image = false;
     if (o->hwnd)
     {
         const bool frame = descendants || (o->presentation && (o->presentation->control_kind == AG_EDIT ||
