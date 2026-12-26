@@ -394,7 +394,10 @@ struct RedrawGuard
 {
     HWND hwnd;
     bool suppressed;
-    explicit RedrawGuard(HWND h) : hwnd(h), suppressed((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0)
+    bool pending;
+    explicit RedrawGuard(HWND h, bool preserve_pending = false)
+        : hwnd(h), suppressed((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0),
+          pending(suppressed && preserve_pending && GetUpdateRect(h, nullptr, FALSE))
     {
         if (suppressed)
             SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
@@ -402,7 +405,13 @@ struct RedrawGuard
     void restore() noexcept
     {
         if (std::exchange(suppressed, false))
+        {
             SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+            // Native trackbar suppression consumes an entered dirty region.
+            // Requeue its complete client image, without painting inside layout.
+            if (pending)
+                InvalidateRect(hwnd, nullptr, FALSE);
+        }
     }
     ~RedrawGuard()
     {

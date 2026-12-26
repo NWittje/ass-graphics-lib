@@ -301,7 +301,7 @@ void Control::appearance_layout()
         const int scroll_offset = panel_scroll_offset(parent);
         OffsetRect(&base, 0, -scroll_offset);
         auto area = native_layout_rect(base);
-        RedrawGuard redraw(hwnd);
+        RedrawGuard redraw(hwnd, true);
         const auto old_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         const auto position = SendMessageW(hwnd, TBM_GETPOS, 0, 0);
         struct Restore

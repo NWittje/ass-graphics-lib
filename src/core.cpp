@@ -40,6 +40,7 @@ BOOL place_window(HWND window, int x, int y, int width, int height)
     RECT current{};
     if (!GetWindowRect(window, &current))
         return FALSE;
+    const RECT source = current;
     const auto style = GetWindowLongPtrW(window, GWL_STYLE);
     if (style & WS_CHILD)
         MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT *>(&current), 2);
@@ -50,7 +51,25 @@ BOOL place_window(HWND window, int x, int y, int width, int height)
     // Position-only moves keep valid pixels, including native edit contents.
     // Changed leaf dimensions require a fresh complete image, not a stale crop.
     const bool resized = current.right - current.left != width || current.bottom - current.top != height;
-    const UINT copy = resized && !(style & WS_CLIPCHILDREN) ? SWP_NOCOPYBITS : 0;
+    UINT copy = resized && !(style & WS_CLIPCHILDREN) ? SWP_NOCOPYBITS : 0;
+    if (!copy && (style & WS_CHILD) && IsWindowVisible(window))
+    {
+        // A preceding sibling placement may already have copied its new pixels
+        // over this old screen source. The control's own image can still be valid.
+        // Discard only that compromised source; isolated moves keep their pixels.
+        for (auto sibling = GetWindow(window, GW_HWNDFIRST); sibling;
+             sibling = GetWindow(sibling, GW_HWNDNEXT))
+        {
+            if (sibling == window || !(GetWindowLongPtrW(sibling, GWL_STYLE) & WS_VISIBLE))
+                continue;
+            RECT other{}, overlap{};
+            if (GetWindowRect(sibling, &other) && IntersectRect(&overlap, &source, &other))
+            {
+                copy = SWP_NOCOPYBITS;
+                break;
+            }
+        }
+    }
     return SetWindowPos(window, nullptr, x, y, width, height,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE | copy);
 }
