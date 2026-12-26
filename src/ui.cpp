@@ -735,11 +735,20 @@ UiCallbackScope::~UiCallbackScope()
 }
 bool ui_blocks_destroy(Object *p)
 {
-    return dispatch_source &&
-           (p == dispatch_source || p == dispatch_source->context ||
-            (p->hwnd && dispatch_source->hwnd &&
-             (p->hwnd == GetAncestor(dispatch_source->hwnd, GA_ROOT) ||
-              p->hwnd == owner_root(dispatch_source->hwnd) || IsChild(p->hwnd, dispatch_source->hwnd))));
+    const auto blocks = [p](Object *source)
+    {
+        return source && (p == source || p == source->context ||
+                          (p->hwnd && source->hwnd &&
+                           (p->hwnd == GetAncestor(source->hwnd, GA_ROOT) ||
+                            p->hwnd == owner_root(source->hwnd) || IsChild(p->hwnd, source->hwnd))));
+    };
+    if (blocks(dispatch_source))
+        return true;
+    if (auto context = bounds_batch_context())
+        for (const auto &placement : context->bounds_placements)
+            if (blocks(placement.object))
+                return true;
+    return false;
 }
 void ui_window_retire(HWND hwnd)
 {

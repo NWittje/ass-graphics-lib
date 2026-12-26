@@ -4,6 +4,7 @@
 #include <windows.h>
 #include "ass_graphics/ass_graphics.h"
 #include "ass_graphics/appearance.h"
+#include "ass_graphics/layout.h"
 #include <tuple>
 #include <algorithm>
 #include <array>
@@ -184,6 +185,15 @@ struct UiFontData
     ag_ui_font_metrics metrics{};
     std::array<int, 10> digits{};
 };
+struct BoundsPlacement
+{
+    Object *object{};
+    ag_rect logical{};
+    RECT pixels{};
+    UINT flags{};
+    bool changed{};
+};
+Context *bounds_batch_context() noexcept;
 struct Context final : Object
 {
     uint32_t children{};
@@ -206,6 +216,7 @@ struct Context final : Object
     ComPtr<ID2D1DCRenderTarget> control_dc;
     ComPtr<ID2D1SolidColorBrush> control_brush;
     std::vector<Object *> objects;
+    std::vector<BoundsPlacement> bounds_placements;
     HWND reaper{};
     HMODULE rich_edit{}; // System control module; released after all context children.
     Context();

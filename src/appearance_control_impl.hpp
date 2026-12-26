@@ -1027,6 +1027,19 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     if (m == WM_ERASEBKGND && (type == AG_PANEL || type == AG_LABEL || type == AG_BUTTON ||
                                type == AG_SLIDER || type == AG_CHECKBOX))
     {
+        if (type == AG_PANEL && w)
+        {
+            const auto background = appearance_colors().background;
+            // A flat opaque parent must erase exposed old child footprints now.
+            // Text leaves still compose background+ink in their single image;
+            // nonopaque overrides must not be blended twice.
+            if (background.a == 1)
+            {
+                RECT r{};
+                GetClientRect(hwnd, &r);
+                ui_fill(this, reinterpret_cast<HDC>(w), r, background);
+            }
+        }
         result = 1;
         return true;
     }

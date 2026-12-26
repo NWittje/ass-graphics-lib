@@ -35,22 +35,11 @@ Object::~Object()
         std::erase(context->objects, this);
     }
 }
-BOOL place_window(HWND window, int x, int y, int width, int height)
+namespace
 {
-    RECT current{};
-    if (!GetWindowRect(window, &current))
-        return FALSE;
-    const RECT source = current;
-    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
-    if (style & WS_CHILD)
-        MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT *>(&current), 2);
-    const RECT wanted{x, y, x + width, y + height};
-    if (EqualRect(&current, &wanted))
-        return TRUE;
-    // Keep geometry immediate, but let one UI dispatch finish before painting.
-    // Position-only moves keep valid pixels, including native edit contents.
-    // Changed leaf dimensions require a fresh complete image, not a stale crop.
-    const bool resized = current.right - current.left != width || current.bottom - current.top != height;
+thread_local Context *active_bounds_context{};
+UINT placement_copy(HWND window, const RECT &source, LONG_PTR style, bool resized)
+{
     UINT copy = resized && !(style & WS_CLIPCHILDREN) ? SWP_NOCOPYBITS : 0;
     if (!copy && (style & WS_CHILD) && IsWindowVisible(window))
     {
@@ -70,6 +59,47 @@ BOOL place_window(HWND window, int x, int y, int width, int height)
             }
         }
     }
+    return copy;
+}
+RECT bounds_pixels(Object *p, ag_rect r)
+{
+    RECT b = pixels(r, dpi(p->hwnd));
+    const int scroll = panel_scroll_offset(GetParent(p->hwnd));
+    b.top -= scroll;
+    b.bottom -= scroll;
+    b = p->native_layout_rect(b);
+    if (const auto n = p->presentation.get();
+        n && n->control_kind == AG_SLIDER && n->slider_geometry && n->slider_dpi == dpi(p->hwnd))
+    {
+        const int available = b.bottom - b.top;
+        const int body = std::clamp(int(std::ceil(n->slider_first.y * 2)), 1, available);
+        b.top += int(std::lround(available * .5f - n->slider_first.y));
+        b.bottom = b.top + body;
+    }
+    return b;
+}
+} // namespace
+Context *bounds_batch_context() noexcept
+{
+    return active_bounds_context;
+}
+BOOL place_window(HWND window, int x, int y, int width, int height)
+{
+    RECT current{};
+    if (!GetWindowRect(window, &current))
+        return FALSE;
+    const RECT source = current;
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if (style & WS_CHILD)
+        MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT *>(&current), 2);
+    const RECT wanted{x, y, x + width, y + height};
+    if (EqualRect(&current, &wanted))
+        return TRUE;
+    // Keep geometry immediate, but let one UI dispatch finish before painting.
+    // Position-only moves keep valid pixels, including native edit contents.
+    // Changed leaf dimensions require a fresh complete image, not a stale crop.
+    const bool resized = current.right - current.left != width || current.bottom - current.top != height;
+    const UINT copy = placement_copy(window, source, style, resized);
     return SetWindowPos(window, nullptr, x, y, width, height,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE | copy);
 }
@@ -395,23 +425,108 @@ ag_result ag_bounds_set(ag_handle h, ag_rect r)
                     L"Invalid bounds");
             p->layout_bounds = r;
             p->has_bounds = true;
-            RECT b = pixels(r, dpi(p->hwnd));
-            const int scroll = panel_scroll_offset(GetParent(p->hwnd));
-            b.top -= scroll;
-            b.bottom -= scroll;
-            b = p->native_layout_rect(b);
-            if (const auto n = p->presentation.get();
-                n && n->control_kind == AG_SLIDER && n->slider_geometry && n->slider_dpi == dpi(p->hwnd))
-            {
-                const int available = b.bottom - b.top;
-                const int body = std::clamp(int(std::ceil(n->slider_first.y * 2)), 1, available);
-                b.top += int(std::lround(available * .5f - n->slider_first.y));
-                b.bottom = b.top + body;
-            }
+            RECT b = bounds_pixels(p, r);
             wincheck(place_window(p->hwnd, b.left, b.top, b.right - b.left, b.bottom - b.top),
                      L"Move window failed");
         });
 }
+
+ag_result ag_bounds_set_many(const ag_placement *placements, uint32_t count)
+{
+    return api(
+        [&]
+        {
+            if (!count)
+                return;
+            require(placements && count <= uint32_t(std::numeric_limits<int>::max()),
+                    L"Invalid placement array");
+            require(!bounds_batch_context(), L"Defer nested placement until the current batch returns",
+                    HRESULT_FROM_WIN32(ERROR_BUSY));
+            auto first = object(placements[0].object);
+            first->ui();
+            require(first->context, L"Placement requires child objects");
+            auto context = first->context;
+            auto &plan = context->bounds_placements;
+            plan.clear();
+            struct Scope
+            {
+                Context *context;
+                ~Scope()
+                {
+                    active_bounds_context = nullptr;
+                    context->bounds_placements.clear();
+                }
+            } scope{context};
+            plan.reserve(count);
+            HWND parent{};
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                auto p = object(placements[i].object);
+                p->ui();
+                const auto r = placements[i].bounds;
+                require(p->kind != Kind::D3D11Surface && IsWindow(p->hwnd) &&
+                            (GetWindowLongPtrW(p->hwnd, GWL_STYLE) & WS_CHILD),
+                        L"Placement requires a live child; resize caller-owned D3D11 hosts directly");
+                require(finite(r.left) && finite(r.top) && finite(r.right) && finite(r.bottom) &&
+                            r.right >= r.left && r.bottom >= r.top,
+                        L"Invalid bounds");
+                const auto owner = GetParent(p->hwnd);
+                if (!i)
+                    parent = owner;
+                require(owner == parent, L"Batch children must share a parent; commit containers first");
+                const auto found = std::find_if(plan.begin(), plan.end(),
+                                                [p](const auto &entry) { return entry.object == p; });
+                if (found != plan.end())
+                    found->logical = r;
+                else
+                    plan.push_back({p, r});
+            }
+            active_bounds_context = context;
+            int changed{};
+            bool visible{};
+            for (auto &entry : plan)
+            {
+                auto p = entry.object;
+                p->layout_bounds = entry.logical;
+                p->has_bounds = true;
+                entry.pixels = bounds_pixels(p, entry.logical);
+                RECT current{};
+                wincheck(GetWindowRect(p->hwnd, &current), L"Placement source unavailable");
+                const auto source = current;
+                MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&current), 2);
+                entry.changed = !EqualRect(&current, &entry.pixels);
+                if (!entry.changed)
+                    continue;
+                const auto style = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
+                const bool resized = current.right - current.left != entry.pixels.right - entry.pixels.left ||
+                                     current.bottom - current.top != entry.pixels.bottom - entry.pixels.top;
+                entry.flags = placement_copy(p->hwnd, source, style, resized);
+                visible |= IsWindowVisible(p->hwnd) != FALSE;
+                ++changed;
+            }
+            if (!changed)
+                return;
+            auto batch = BeginDeferWindowPos(changed);
+            wincheck(batch != nullptr, L"Cannot begin sibling placement");
+            for (const auto &entry : plan)
+            {
+                if (!entry.changed)
+                    continue;
+                const auto &r = entry.pixels;
+                // DEFERERASE is a SetWindowPos flag, not a supported HDWP flag.
+                batch = DeferWindowPos(batch, entry.object->hwnd, nullptr, r.left, r.top, r.right - r.left,
+                                       r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | entry.flags);
+                wincheck(batch != nullptr, L"Cannot prepare sibling placement");
+            }
+            // Clear only already-pending parent background, without generating a
+            // content paint or invalidating the subtree. Native commit erases its
+            // newly exposed child footprints in the same normal update cycle.
+            if (visible)
+                RedrawWindow(parent, nullptr, nullptr, RDW_ERASENOW | RDW_NOCHILDREN);
+            wincheck(EndDeferWindowPos(batch), L"Sibling placement failed");
+        });
+}
+
 double ag_slider_quantize(double v, double lo, double hi, double step)
 {
     if (!std::isfinite(v) || !std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(step) || step <= 0 ||
