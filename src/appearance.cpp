@@ -32,6 +32,75 @@ UiPresentation::~UiPresentation()
     for (auto h : label_windows)
         if (IsWindow(h))
             DestroyWindow(h);
+    if (paint_dc)
+    {
+        if (paint_original)
+            SelectObject(paint_dc, paint_original);
+        if (paint_bitmap)
+            DeleteObject(paint_bitmap);
+        DeleteDC(paint_dc);
+    }
+}
+UiPaintBuffer::UiPaintBuffer(Object *o, HDC destination, RECT r)
+    : state(*o->presentation), destination(destination), bounds(r)
+{
+    if (!state.paint_dc)
+    {
+        state.paint_dc = CreateCompatibleDC(destination);
+        wincheck(state.paint_dc != nullptr, L"Control paint DC unavailable");
+    }
+    if (r.right > state.paint_width || r.bottom > state.paint_height || !state.paint_bitmap)
+    {
+        const int width = r.right > state.paint_width ? std::max(r.right, LONG(state.paint_width * 2))
+                                                      : std::max(1, state.paint_width);
+        const int height = r.bottom > state.paint_height ? std::max(r.bottom, LONG(state.paint_height * 2))
+                                                         : std::max(1, state.paint_height);
+        BITMAPINFO info{};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
+        void *pixels{};
+        auto bitmap = CreateDIBSection(state.paint_dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        wincheck(bitmap != nullptr, L"Control paint bitmap unavailable");
+        auto previous = static_cast<HBITMAP>(SelectObject(state.paint_dc, bitmap));
+        if (state.paint_bitmap)
+            DeleteObject(state.paint_bitmap);
+        else
+            state.paint_original = previous;
+        state.paint_bitmap = bitmap;
+        state.paint_width = width;
+        state.paint_height = height;
+    }
+    // SaveDC also drains the thread's prior GDI copy before D2D reuses this DIB.
+    saved = SaveDC(state.paint_dc);
+    wincheck(saved != 0, L"Control paint state unavailable");
+    IntersectClipRect(state.paint_dc, r.left, r.top, r.right, r.bottom);
+}
+UiPaintBuffer::~UiPaintBuffer()
+{
+    if (saved)
+        RestoreDC(state.paint_dc, saved);
+}
+void UiPaintBuffer::finish()
+{
+    RestoreDC(state.paint_dc, saved);
+    saved = 0;
+    const LONG left = std::max(0L, bounds.left), top = std::max(0L, bounds.top);
+    if (bounds.right > left && bounds.bottom > top)
+        wincheck(BitBlt(destination, left, top, bounds.right - left, bounds.bottom - top, state.paint_dc,
+                        left, top, SRCCOPY),
+                 L"Control paint copy failed");
+}
+void ui_fill(Object *owner, HDC dc, RECT r, ag_color color)
+{
+    if (color.a != 1)
+    {
+        UiPaintSession draw(owner, dc, r);
+        draw.fill(r, color);
+        draw.finish();
+        return;
+    }
+    const auto previous = SetDCBrushColor(dc, rgb(color));
+    FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, previous);
 }
 std::shared_ptr<UiPresentation> ui_copy_presentation(const ag_ui_appearance *a, const ag_ui_presentation *p)
 {
@@ -523,16 +592,22 @@ void ui_circle(Object *o, HDC dc, RECT r, ag_color a, ag_color b, float w)
     draw.circle(r, a, b, w);
     draw.finish();
 }
-void ui_invalidate(Object *o)
+void ui_invalidate(Object *o, bool descendants)
 {
     if (o->hwnd)
-        RedrawWindow(o->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+    {
+        const bool frame = descendants || (o->presentation && (o->presentation->control_kind == AG_EDIT ||
+                                                               o->presentation->control_kind == AG_NUMERIC));
+        RedrawWindow(o->hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | (frame ? RDW_FRAME : 0) |
+                         (descendants ? RDW_ALLCHILDREN : RDW_NOCHILDREN));
+    }
 }
 void Object::appearance_changed()
 {
     if (hwnd)
         wincheck(SetPropW(hwnd, L"ASS.Graphics.Appearance", this), L"Appearance identity unavailable");
-    ui_invalidate(this);
+    ui_invalidate(this, true);
 }
 void ui_metrics_base(Object *o, const wchar_t *text, float width, ag_ui_metrics &m)
 {

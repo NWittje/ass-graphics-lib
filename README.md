@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.23.1 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.23.2 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. Version 1.22 adds opt-in anchored transient selectors/command menus, native segmented or custom ASCII fields, colour swatches, compact transactional percent sliders, mouse-only button hover, and heading/muted/icon roles. Existing controls retain their default behaviour. The UI additions currently have native C/C++ wrappers; existing managed bindings remain compatible.
 
@@ -19,6 +19,11 @@ The additions have native C/C++ wrappers; existing managed bindings remain compa
 Version1.23.1 corrects opted-in slider geometry and native input alignment,
 profile fill for disabled readonly fields, list/popup outlines and inherited GDI
 text alignment. Existing API layouts and legacy control behaviour are preserved.
+
+Version1.23.2 coalesces native geometry repaint, limits hover to controls with
+hot styling, buffers complete custom-control pixels and skips unchanged slider,
+bounds and visibility refreshes. Flat label/panel fills use native GDI; active
+native editing and public ABI1 entry points remain unchanged.
 
 This repository contains implementation source, public headers, shader/resource inputs, external-font notices/licenses, build definitions and source examples. Compiled SDKs, binaries, tests, testing tools, logs, local automation and investigation records are intentionally excluded.
 

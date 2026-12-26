@@ -35,6 +35,29 @@ Object::~Object()
         std::erase(context->objects, this);
     }
 }
+BOOL place_window(HWND window, int x, int y, int width, int height)
+{
+    RECT current{};
+    if (!GetWindowRect(window, &current))
+        return FALSE;
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    if (style & WS_CHILD)
+        MapWindowPoints(nullptr, GetParent(window), reinterpret_cast<POINT *>(&current), 2);
+    const RECT wanted{x, y, x + width, y + height};
+    if (EqualRect(&current, &wanted))
+        return TRUE;
+    // Keep geometry immediate, but let one UI dispatch finish before painting.
+    // Containers retain valid child pixels; a small exposed strip must not
+    // discard the whole subtree. Custom leaves redraw their complete content.
+    const UINT copy = (style & WS_CLIPCHILDREN) ? 0 : SWP_NOCOPYBITS;
+    return SetWindowPos(window, nullptr, x, y, width, height,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_DEFERERASE | copy);
+}
+void show_child(HWND window, bool visible)
+{
+    if (bool(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != visible)
+        ShowWindow(window, visible ? SW_SHOWNA : SW_HIDE);
+}
 Context::Context() : Object(Kind::Context, nullptr)
 {
     theme = {{.973f, .973f, .973f, 1},
@@ -357,7 +380,15 @@ ag_result ag_bounds_set(ag_handle h, ag_rect r)
             b.top -= scroll;
             b.bottom -= scroll;
             b = p->native_layout_rect(b);
-            wincheck(MoveWindow(p->hwnd, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE),
+            if (const auto n = p->presentation.get();
+                n && n->control_kind == AG_SLIDER && n->slider_geometry && n->slider_dpi == dpi(p->hwnd))
+            {
+                const int available = b.bottom - b.top;
+                const int body = std::clamp(int(std::ceil(n->slider_first.y * 2)), 1, available);
+                b.top += int(std::lround(available * .5f - n->slider_first.y));
+                b.bottom = b.top + body;
+            }
+            wincheck(place_window(p->hwnd, b.left, b.top, b.right - b.left, b.bottom - b.top),
                      L"Move window failed");
         });
 }

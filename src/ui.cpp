@@ -275,8 +275,11 @@ struct List final : Object
         m.minimum = {2 * presentation->profile.row_padding + 2 * m.font.size + m.scrollbar, row_height};
         m.baseline = (row_height - m.font.line_height) / 2 + m.font.ascent;
     }
-    void draw_appearance(const DRAWITEMSTRUCT &d)
+    void draw_appearance(const DRAWITEMSTRUCT &source)
     {
+        UiPaintBuffer buffer(this, source.hDC, source.rcItem);
+        auto d = source;
+        d.hDC = buffer.dc();
         auto &n = *presentation;
         auto &a = n.profile;
         const auto &row = rows[d.itemID];
@@ -337,6 +340,7 @@ struct List final : Object
             RECT label{d.rcItem.left + 2, cy + radius + LONG(3 * s), d.rcItem.right - 2, d.rcItem.bottom - 2};
             ui_text(this, d.hDC, label, row.primary, AG_UI_FONT_SECONDARY, paint.text, AG_UI_ALIGN_CENTER,
                     marked, true);
+            buffer.finish();
             return;
         }
         RECT content = d.rcItem;
@@ -387,6 +391,7 @@ struct List final : Object
         }
         ui_text(this, d.hDC, first, row.primary, n.style.font_role, paint.text, AG_UI_ALIGN_LEFT, marked,
                 true);
+        buffer.finish();
     }
     void draw(const DRAWITEMSTRUCT &d)
     {
@@ -534,6 +539,23 @@ struct List final : Object
         Dispatch input(p);
         try
         {
+            if (p->presentation && m == WM_ERASEBKGND)
+            {
+                RECT empty{};
+                GetClientRect(h, &empty);
+                if (!p->rows.empty())
+                {
+                    RECT last{};
+                    if (SendMessageW(h, LB_GETITEMRECT, p->rows.size() - 1,
+                                     reinterpret_cast<LPARAM>(&last)) != LB_ERR)
+                        empty.top = std::clamp(last.bottom, 0L, empty.bottom);
+                }
+                // Owner-drawn rows replace their whole background with their
+                // text. Erase only the unused tail, not the existing row ink.
+                if (empty.top < empty.bottom)
+                    ui_fill(p, reinterpret_cast<HDC>(w), empty, ui_paint(p).background);
+                return 1;
+            }
             if (p->presentation && !p->popup)
             {
                 if (m == WM_NCCALCSIZE)

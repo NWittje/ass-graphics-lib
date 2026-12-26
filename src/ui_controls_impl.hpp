@@ -88,8 +88,8 @@ void ControlExtension::layout()
     RECT r{};
     GetWindowRect(owner->hwnd, &r);
     MapWindowPoints(nullptr, owner->parent, reinterpret_cast<POINT *>(&r), 2);
-    MoveWindow(owner->value_label, r.right + MulDiv(4, dpi(owner->hwnd), 96), r.top,
-               MulDiv(60, dpi(owner->hwnd), 96), r.bottom - r.top, TRUE);
+    place_window(owner->value_label, r.right + MulDiv(4, dpi(owner->hwnd), 96), r.top,
+                 MulDiv(60, dpi(owner->hwnd), 96), r.bottom - r.top);
     SendMessageW(owner->value_label, WM_SETFONT,
                  reinterpret_cast<WPARAM>(owner->context->font(0, false, dpi(owner->hwnd))), TRUE);
 }
@@ -367,7 +367,7 @@ void ControlExtension::layout_grid()
         GetWindowRect(grid_windows[i], &old);
         MapWindowPoints(nullptr, owner->hwnd, reinterpret_cast<POINT *>(&old), 2);
         if (!EqualRect(&r, &old))
-            MoveWindow(grid_windows[i], r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+            place_window(grid_windows[i], r.left, r.top, r.right - r.left, r.bottom - r.top);
         ShowWindow(grid_windows[i], SW_SHOWNA);
     }
 }
@@ -727,6 +727,15 @@ ag_result ag_ui_slider_bind(ag_handle h, double value, uint32_t step, const wcha
                 // Refreshing this owner must not end its active undo gesture.
                 // The native preview wins until commit/cancel; new owner/config
                 // uses a new generation (or changed step) to retire it silently.
+                x.callback = callback;
+                x.user = user;
+                return;
+            }
+            if (x.compact && x.generation == generation && x.slider_step == step && x.exact == value &&
+                x.imported == (label != nullptr) && (!label || x.imported_label == label) &&
+                std::min(p->maximum, p->minimum + SendMessageW(p->hwnd, TBM_GETPOS, 0, 0) * p->step) ==
+                    ag_slider_quantize(value, 0, 100, step))
+            {
                 x.callback = callback;
                 x.user = user;
                 return;

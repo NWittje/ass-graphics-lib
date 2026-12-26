@@ -338,8 +338,8 @@ void Control::appearance_layout()
             MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&current), 2);
             RECT wanted{area.left, top, area.right, top + body};
             if (!EqualRect(&current, &wanted))
-                MoveWindow(hwnd, wanted.left, wanted.top, wanted.right - wanted.left,
-                           wanted.bottom - wanted.top, TRUE);
+                place_window(hwnd, wanted.left, wanted.top, wanted.right - wanted.left,
+                             wanted.bottom - wanted.top);
         };
         place(first.y);
         first = probe(low);
@@ -355,6 +355,7 @@ void Control::appearance_layout()
             n.slider_stops[i] = probe(low + LRESULT(std::llround((high - low) * fraction)));
         }
         n.slider_geometry = true;
+        n.slider_dpi = d;
     }
     RECT r{};
     GetWindowRect(hwnd, &r);
@@ -368,11 +369,16 @@ void Control::appearance_layout()
     SetWindowLongPtrW(value_label, GWL_STYLE,
                       (GetWindowLongPtrW(value_label, GWL_STYLE) & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW);
     const auto value_width = int(std::lround(a.slider_value_width * s));
-    MoveWindow(value_label, r.right + int(std::lround(a.slider_value_gap * s)), group.top, value_width,
-               area_bottom - group.top, TRUE);
-    SendMessageW(value_label, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_VALUE).font),
-                 TRUE);
-    ShowWindow(value_label, visible && (n.style.flags & AG_UI_AP_SLIDER_VALUE) ? SW_SHOWNA : SW_HIDE);
+    place_window(value_label, r.right + int(std::lround(a.slider_value_gap * s)), group.top, value_width,
+                 area_bottom - group.top);
+    const auto value_font = ui_font(this, AG_UI_FONT_VALUE).font;
+    if (n.value_font_cache != value_font)
+    {
+        SendMessageW(value_label, WM_SETFONT, reinterpret_cast<WPARAM>(value_font), FALSE);
+        n.value_font_cache = value_font;
+        InvalidateRect(value_label, nullptr, FALSE);
+    }
+    show_child(value_label, visible && (n.style.flags & AG_UI_AP_SLIDER_VALUE));
     if (extension && extension->compact)
         n.value_text = extension->display_cache;
     else
@@ -400,16 +406,25 @@ void Control::appearance_layout()
         {
             if (show)
             {
-                SetWindowTextW(h, n.labels[i].c_str());
-                SendMessageW(h, WM_SETFONT,
-                             reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_SECONDARY).font), TRUE);
+                if (n.label_text_cache[i] != n.labels[i])
+                {
+                    SetWindowTextW(h, n.labels[i].c_str());
+                    n.label_text_cache[i] = n.labels[i];
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                const auto font = ui_font(this, AG_UI_FONT_SECONDARY).font;
+                if (n.label_font_cache[i] != font)
+                {
+                    SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+                    n.label_font_cache[i] = font;
+                    InvalidateRect(h, nullptr, FALSE);
+                }
                 const int x = r.left + int(std::lround(n.slider_stops[i].x));
                 const int half =
                     int(std::ceil(ui_text_width(this, n.labels[i], AG_UI_FONT_SECONDARY) * s / 2)) + 2;
-                MoveWindow(h, x - half, area_bottom, 2 * half, int(std::lround(a.slider_stop_height * s)),
-                           TRUE);
+                place_window(h, x - half, area_bottom, 2 * half, int(std::lround(a.slider_stop_height * s)));
             }
-            ShowWindow(h, visible && show ? SW_SHOWNA : SW_HIDE);
+            show_child(h, visible && show);
         }
     }
 }
@@ -419,6 +434,7 @@ void Control::appearance_changed()
     auto &n = *presentation;
     n.owner = this;
     n.control_kind = type;
+    n.slider_geometry = false;
     if (n.style.role == AG_UI_AP_AUTO)
     {
         n.style.role = ui_control_role(type);
@@ -454,6 +470,7 @@ void Control::appearance_changed()
     }
     if (type == AG_PANEL)
     {
+        scroll_page_cache = scroll_extent_cache = -1;
         if (n.style.flags & AG_UI_AP_PANEL_SCROLL)
             style |= WS_VSCROLL;
         else
@@ -485,37 +502,39 @@ void Control::appearance_changed()
     appearance_layout();
     Object::appearance_changed();
 }
-bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
+bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source)
 {
     if (!presentation)
         return false;
     auto &n = *presentation;
+    if (source.hwndItem != hwnd && source.hwndItem != value_label &&
+        std::find(n.label_windows.begin(), n.label_windows.end(), source.hwndItem) == n.label_windows.end())
+        return false;
+    if (n.paint_hold || n.slider_layout)
+        return true;
+    UiPaintBuffer buffer(this, source.hDC, source.rcItem);
+    auto item = source;
+    item.hDC = buffer.dc();
     auto &a = n.profile;
     auto colors = appearance_colors();
     const float s = dpi(hwnd) / 96.f;
     RECT box = item.rcItem;
     if (item.hwndItem == value_label)
     {
-        {
-            UiPaintSession background(this, item.hDC, box);
-            background.fill(box, colors.background);
-            background.finish();
-        }
+        ui_fill(this, item.hDC, box, colors.background);
         ui_text(this, item.hDC, box, n.value_text, AG_UI_FONT_VALUE, colors.text, AG_UI_ALIGN_RIGHT, false,
                 false);
+        buffer.finish();
         return true;
     }
     for (uint32_t i = 0; i < 5; ++i)
         if (item.hwndItem == n.label_windows[i])
         {
-            {
-                UiPaintSession background(this, item.hDC, box);
-                background.fill(box, colors.background);
-                background.finish();
-            }
+            ui_fill(this, item.hDC, box, colors.background);
             const bool current = std::abs(value() - n.label_values[i]) < .000001;
             ui_text(this, item.hDC, box, n.labels[i], AG_UI_FONT_SECONDARY,
                     current ? a.accent : colors.secondary, AG_UI_ALIGN_CENTER, current, false);
+            buffer.finish();
             return true;
         }
     if (item.hwndItem != hwnd)
@@ -551,6 +570,23 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
                         IsWindowEnabled(hwnd) ? a.thumb_border : a.disabled_text, stroke);
         }
         draw.finish();
+        buffer.finish();
+        return true;
+    }
+    if (type == AG_LABEL && !n.icon && !n.style.disclosure)
+    {
+        ui_fill(this, item.hDC, box, colors.background);
+        RECT content{box.left + LONG(std::lround(n.style.insets.left * s)),
+                     box.top + LONG(std::lround(n.style.insets.top * s)),
+                     box.right - LONG(std::lround(n.style.insets.right * s)),
+                     box.bottom - LONG(std::lround(n.style.insets.bottom * s))};
+        const auto alignment = n.style.alignment != AG_UI_ALIGN_AUTO ? n.style.alignment
+                               : style_flags & AG_STYLE_ALIGN_RIGHT  ? AG_UI_ALIGN_RIGHT
+                               : style_flags & AG_STYLE_ALIGN_CENTER ? AG_UI_ALIGN_CENTER
+                                                                     : AG_UI_ALIGN_LEFT;
+        ui_text(this, item.hDC, content, n.caption, n.style.font_role, colors.text, alignment, selected,
+                n.style.flags & AG_UI_AP_ELLIPSIS, !(n.style.flags & AG_UI_AP_ELLIPSIS));
+        buffer.finish();
         return true;
     }
     UiPaintSession draw(this, item.hDC, box);
@@ -642,6 +678,7 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
         ui_text(this, item.hDC, content, n.caption, n.style.font_role, colors.text, alignment, selected,
                 n.style.flags & AG_UI_AP_ELLIPSIS, type == AG_LABEL && !(n.style.flags & AG_UI_AP_ELLIPSIS));
     }
+    buffer.finish();
     return true;
 }
 void Control::appearance_metrics(const wchar_t *text, float width, ag_ui_metrics &m)
@@ -767,7 +804,10 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         appearance_text_layout();
         return true;
     }
-    if (m == WM_MOUSEMOVE && !n.hot)
+    const bool hot_ink = n.style.role == AG_UI_AP_PRIMARY || n.style.role == AG_UI_AP_ACCENT ||
+                         n.style.role == AG_UI_AP_DANGER || n.style.role == AG_UI_AP_BUTTON ||
+                         n.style.role == AG_UI_AP_FLAT || n.style.role == AG_UI_AP_CHECKBOX;
+    if (hot_ink && m == WM_MOUSEMOVE && !n.hot)
     {
         n.hot = true;
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -813,8 +853,24 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
             return true;
         }
     }
+    if (m == WM_PAINT && n.paint_hold)
+    {
+        result = 0;
+        return true;
+    }
     if (m == WM_SETTEXT)
     {
+        struct Restore
+        {
+            bool &flag;
+            bool previous;
+            ~Restore()
+            {
+                flag = previous;
+            }
+        } restore{n.paint_hold, std::exchange(n.paint_hold, true)};
+        // Native classes may draw inline before our literal cache is current.
+        // Keep their text/accessibility processing, then queue one final paint.
         result = DefSubclassProc(hwnd, m, w, l);
         n.caption = read_text();
         ui_invalidate(this);
@@ -895,15 +951,13 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         if (m == WM_PAINT || m == WM_PRINTCLIENT)
         {
             PAINTSTRUCT ps{};
-            auto dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : BeginPaint(hwnd, &ps);
+            auto destination = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : BeginPaint(hwnd, &ps);
             RECT r{};
             GetClientRect(hwnd, &r);
+            UiPaintBuffer buffer(this, destination, r);
+            const auto dc = buffer.dc();
             auto colors = appearance_colors();
-            {
-                UiPaintSession draw(this, dc, r);
-                draw.fill(r, colors.background);
-                draw.finish();
-            }
+            ui_fill(this, dc, r, colors.background);
             // The HWND/text services stay disabled and retain native buffer,
             // undo, selection and accessibility. Only inert pixels are owned here.
             if (extension && extension->field && extension->cells)
@@ -930,14 +984,15 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
                                                                       : AG_UI_ALIGN_LEFT;
                 ui_text(this, dc, format, n.caption, n.style.font_role, colors.text, alignment, false, false);
             }
+            buffer.finish();
             if (m == WM_PAINT)
                 EndPaint(hwnd, &ps);
             result = 0;
             return true;
         }
     }
-    if (m == WM_ERASEBKGND &&
-        (type == AG_PANEL || type == AG_LABEL || type == AG_SLIDER || type == AG_CHECKBOX))
+    if (m == WM_ERASEBKGND && (type == AG_PANEL || type == AG_LABEL || type == AG_BUTTON ||
+                               type == AG_SLIDER || type == AG_CHECKBOX))
     {
         result = 1;
         return true;
@@ -952,9 +1007,7 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         GetClientRect(hwnd, &r);
         if (type == AG_PANEL)
         {
-            UiPaintSession draw(this, dc, r);
-            draw.fill(r, appearance_colors().background);
-            draw.finish();
+            ui_fill(this, dc, r, appearance_colors().background);
         }
         else
         {

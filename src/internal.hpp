@@ -228,13 +228,20 @@ struct UiPresentation
     std::wstring caption, value_text;
     std::array<const UiFontData *, AG_UI_FONT_ROLE_COUNT * 2> font_cache{};
     UINT font_dpi{};
+    HDC paint_dc{};
+    HBITMAP paint_bitmap{}, paint_original{};
+    int paint_width{}, paint_height{};
     Object *owner{};
     uint32_t control_kind{};
     // Physical client coordinates from silent native setup, never paint-time probing.
     ag_point slider_first{}, slider_last{};
     std::array<ag_point, 5> slider_stops{};
     bool slider_geometry{}, slider_layout{};
-    bool hot{}, expanded{}, formatting{}, composing{}, literal_mode{};
+    UINT slider_dpi{};
+    std::array<std::wstring, 5> label_text_cache;
+    std::array<HFONT, 5> label_font_cache{};
+    HFONT value_font_cache{};
+    bool hot{}, expanded{}, formatting{}, composing{}, literal_mode{}, paint_hold{};
     ~UiPresentation();
 };
 struct UiPaint
@@ -254,7 +261,28 @@ void ui_icon_draw(Object *, HDC, RECT, ag_color);
 void ui_line(Object *, HDC, POINT, POINT, ag_color, float);
 void ui_circle(Object *, HDC, RECT, ag_color, ag_color, float);
 void ui_metrics_base(Object *, const wchar_t *, float, ag_ui_metrics &);
-void ui_invalidate(Object *);
+void ui_invalidate(Object *, bool descendants = false);
+void ui_fill(Object *, HDC, RECT, ag_color);
+BOOL place_window(HWND, int, int, int, int);
+void show_child(HWND, bool);
+// Compose opaque custom pixels without exposing background before literal text.
+// The presentation owns capacity; a paint never hands its DC to application code.
+class UiPaintBuffer
+{
+    UiPresentation &state;
+    HDC destination{};
+    RECT bounds{};
+    int saved{};
+
+  public:
+    UiPaintBuffer(Object *, HDC, RECT);
+    ~UiPaintBuffer();
+    HDC dc() const
+    {
+        return state.paint_dc;
+    }
+    void finish();
+};
 ComPtr<ID2D1PathGeometry> ui_path_geometry(ag_handle, Context *);
 class UiPaintSession
 {

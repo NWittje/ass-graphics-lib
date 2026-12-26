@@ -635,6 +635,7 @@ struct Control final : Object
     bool dirty{}, notified{};
     uint32_t state{}, pending_state{};
     int scroll{}, extent{}, wheel_remainder{};
+    int scroll_page_cache{-1}, scroll_extent_cache{-1};
     std::vector<Control *> pages;
     Control *tabs{};
     Control(Context *c, const ag_control_desc &d, ag_event_fn cb, void *u)
@@ -1102,7 +1103,7 @@ struct Control final : Object
                 GetWindowRect(page->hwnd, &previous);
                 MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT *>(&previous), 2);
                 if (!EqualRect(&previous, &r))
-                    MoveWindow(page->hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, TRUE);
+                    place_window(page->hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top);
                 const bool visible = int(i) == active;
                 if (page->update_depth)
                 {
@@ -1136,13 +1137,24 @@ struct Control final : Object
         RECT r{};
         GetClientRect(hwnd, &r);
         int next = std::clamp(y, 0, std::max(0, extent - int(r.bottom)));
-        ScrollWindowEx(hwnd, 0, scroll - next, nullptr, nullptr, nullptr, nullptr,
-                       SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+        const bool moved = next != scroll;
+        if (moved)
+            ScrollWindowEx(hwnd, 0, scroll - next, nullptr, nullptr, nullptr, nullptr,
+                           SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
         scroll = next;
-        SCROLLINFO si{
-            sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS, 0, std::max(0, extent - 1), UINT(r.bottom), scroll,
-            0};
-        SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+        if (moved || scroll_page_cache != r.bottom || scroll_extent_cache != extent)
+        {
+            SCROLLINFO si{sizeof(si),
+                          SIF_RANGE | SIF_PAGE | SIF_POS,
+                          0,
+                          std::max(0, extent - 1),
+                          UINT(r.bottom),
+                          scroll,
+                          0};
+            SetScrollInfo(hwnd, SB_VERT, &si, TRUE);
+            scroll_page_cache = r.bottom;
+            scroll_extent_cache = extent;
+        }
         notify_viewport();
     }
     void draw_button(const DRAWITEMSTRUCT &item)
@@ -1575,8 +1587,7 @@ struct Control final : Object
                     RECT r{};
                     GetWindowRect(h, &r);
                     MapWindowPoints(nullptr, p->parent, reinterpret_cast<POINT *>(&r), 2);
-                    MoveWindow(p->value_label, r.left, r.bottom, r.right - r.left, MulDiv(24, dpi(h), 96),
-                               TRUE);
+                    place_window(p->value_label, r.left, r.bottom, r.right - r.left, MulDiv(24, dpi(h), 96));
                     SendMessageW(p->value_label, WM_SETFONT,
                                  reinterpret_cast<WPARAM>(p->context->font(0, false, dpi(h))), TRUE);
                 }
@@ -2030,8 +2041,8 @@ ag_result ag_window_fit(ag_handle h)
                      L"Monitor lookup failed");
             int width = std::min(r.right - r.left, mi.rcWork.right - mi.rcWork.left),
                 height = std::min(r.bottom - r.top, mi.rcWork.bottom - mi.rcWork.top);
-            MoveWindow(p->hwnd, std::clamp(r.left, mi.rcWork.left, mi.rcWork.right - width),
-                       std::clamp(r.top, mi.rcWork.top, mi.rcWork.bottom - height), width, height, TRUE);
+            place_window(p->hwnd, std::clamp(r.left, mi.rcWork.left, mi.rcWork.right - width),
+                         std::clamp(r.top, mi.rcWork.top, mi.rcWork.bottom - height), width, height);
         });
 }
 ag_result ag_tray_create(ag_handle h, const wchar_t *t, ag_handle *out)
@@ -2423,7 +2434,7 @@ ag_result ag_control_update_end(ag_handle h)
             auto p = get<Control>(h, Kind::Control);
             p->ui();
             p->end_update();
-            if (p->presentation)
+            if (p->presentation && !p->update_depth)
                 p->appearance_layout();
         });
 }
@@ -2846,13 +2857,21 @@ ag_result ag_visible(ag_handle h, uint32_t visible)
         {
             auto p = window_object(h);
             const bool was_visible = (GetWindowLongPtrW(p->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-            if (!visible)
-                cancel_button_tree(p->hwnd);
             if (p->kind == Kind::Control && static_cast<Control *>(p)->update_depth)
             {
-                static_cast<Control *>(p)->update_visible = visible != 0;
+                auto c = static_cast<Control *>(p);
+                if (c->update_visible != bool(visible))
+                {
+                    if (!visible)
+                        cancel_button_tree(p->hwnd);
+                    c->update_visible = visible != 0;
+                }
                 return;
             }
+            if (was_visible == bool(visible))
+                return;
+            if (!visible)
+                cancel_button_tree(p->hwnd);
             ShowWindow(p->hwnd, visible ? SW_SHOW : SW_HIDE);
             if (p->kind == Kind::Control)
             {

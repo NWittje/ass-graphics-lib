@@ -233,20 +233,20 @@ struct Popup final : Object
                                          96.f)) +
                                2 * inset)
                 : 0;
-        MoveWindow(header, padding, padding, w - 2 * padding - secondary_width, head, TRUE);
+        place_window(header, padding, padding, w - 2 * padding - secondary_width, head);
         if (header_secondary)
         {
             ShowWindow(header_secondary, head && !secondary_text.empty() ? SW_SHOWNA : SW_HIDE);
-            MoveWindow(header_secondary, w - padding - secondary_width, padding, secondary_width, head, TRUE);
+            place_window(header_secondary, w - padding - secondary_width, padding, secondary_width, head);
         }
         if (destination)
         {
             ShowWindow(destination, destination_height ? SW_SHOWNA : SW_HIDE);
-            MoveWindow(destination, padding, height - padding - footer, w - 2 * padding, destination_height,
-                       TRUE);
+            place_window(destination, padding, height - padding - footer, w - 2 * padding,
+                         destination_height);
         }
-        MoveWindow(list->hwnd, padding, padding + head, w - 2 * padding,
-                   std::max(1, height - head - footer - 2 * padding), TRUE);
+        place_window(list->hwnd, padding, padding + head, w - 2 * padding,
+                     std::max(1, height - head - footer - 2 * padding));
         if (horizontal)
             SendMessageW(list->hwnd, LB_SETCOLUMNWIDTH,
                          palette_column_width > 0 ? std::lround(palette_column_width * scale / 96.f) : row,
@@ -264,15 +264,15 @@ struct Popup final : Object
                 auto h = object(buttons[i])->hwnd;
                 ShowWindow(h, !editing && i < action_count ? SW_SHOWNA : SW_HIDE);
                 if (!editing && i < action_count)
-                    MoveWindow(h, action_padding + int(i) * (button_width + action_gap), button_top,
-                               button_width, button_height, TRUE);
+                    place_window(h, action_padding + int(i) * (button_width + action_gap), button_top,
+                                 button_width, button_height);
             }
         if (editor)
         {
             auto h = object(editor)->hwnd;
             ShowWindow(h, editing ? SW_SHOWNA : SW_HIDE);
             if (editing)
-                MoveWindow(h, action_padding, button_top, w - 2 * action_padding, button_height, TRUE);
+                place_window(h, action_padding, button_top, w - 2 * action_padding, button_height);
         }
     }
 
@@ -466,9 +466,10 @@ struct Popup final : Object
                 else
                     return DefWindowProcW(h, m, w, l);
                 auto &a = p->presentation->profile;
-                UiPaintSession draw(p, item->hDC, item->rcItem);
-                draw.fill(item->rcItem, item->hwndItem == p->destination ? a.menu_footer : a.menu_header);
-                draw.finish();
+                UiPaintBuffer buffer(p, item->hDC, item->rcItem);
+                const auto dc = buffer.dc();
+                ui_fill(p, dc, item->rcItem,
+                        item->hwndItem == p->destination ? a.menu_footer : a.menu_header);
                 auto box = item->rcItem;
                 const LONG inset = MulDiv(10, dpi(h), 96);
                 box.left += inset;
@@ -484,9 +485,10 @@ struct Popup final : Object
                     box.top = baseline - LONG(std::lround(secondary.ascent * scale));
                     box.bottom = box.top + LONG(std::lround(secondary.line_height * scale));
                 }
-                ui_text(p, item->hDC, box, text, role, role == AG_UI_FONT_MENU ? a.text : a.secondary,
+                ui_text(p, dc, box, text, role, role == AG_UI_FONT_MENU ? a.text : a.secondary,
                         item->hwndItem == p->header_secondary ? AG_UI_ALIGN_RIGHT : AG_UI_ALIGN_LEFT,
                         role == AG_UI_FONT_MENU, true);
+                buffer.finish();
                 return TRUE;
             }
             if (p->presentation && (m == WM_PAINT || m == WM_PRINTCLIENT))
@@ -1051,6 +1053,8 @@ struct Swatch final : Object
         {
             try
             {
+                if (m == WM_ERASEBKGND)
+                    return 1;
                 if (m == WM_MOUSEMOVE && !p->presentation->hot)
                 {
                     p->presentation->hot = true;
@@ -1058,7 +1062,7 @@ struct Swatch final : Object
                     TrackMouseEvent(&t);
                     ui_invalidate(p);
                 }
-                if (m == WM_MOUSELEAVE)
+                if (m == WM_MOUSELEAVE && p->presentation->hot)
                 {
                     p->presentation->hot = false;
                     ui_invalidate(p);
@@ -1139,8 +1143,11 @@ struct Swatch final : Object
         m.icon_reserve = 26 + presentation->profile.icon_gap;
         m.content.left += m.icon_reserve;
     }
-    void draw_appearance(const DRAWITEMSTRUCT &item)
+    void draw_appearance(const DRAWITEMSTRUCT &source)
     {
+        UiPaintBuffer buffer(this, source.hDC, source.rcItem);
+        auto item = source;
+        item.hDC = buffer.dc();
         auto &n = *presentation;
         auto &a = n.profile;
         const float s = dpi(hwnd) / 96.f;
@@ -1176,6 +1183,7 @@ struct Swatch final : Object
         if (!compact)
             ui_text(this, item.hDC, content, n.caption, n.style.font_role, paint.text, AG_UI_ALIGN_LEFT,
                     false, true);
+        buffer.finish();
     }
     void draw(const DRAWITEMSTRUCT &item)
     {
