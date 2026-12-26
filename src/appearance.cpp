@@ -27,6 +27,109 @@ std::wstring caption(Object *o, const wchar_t *text)
     return value;
 }
 } // namespace
+UiFrameImage::~UiFrameImage()
+{
+    if (dc)
+    {
+        if (original)
+            SelectObject(dc, original);
+        if (bitmap)
+            DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+}
+void ui_frame(Object *owner, HDC destination, RECT bounds, const UiPaint &paint, bool focus)
+{
+    auto &n = *owner->presentation;
+    auto &a = n.profile;
+    const auto surface = ui_surface(owner);
+    const auto outer = surface == AG_UI_SURFACE_WORK          ? a.workspace
+                       : surface == AG_UI_SURFACE_INVERSE     ? a.inverse
+                       : surface == AG_UI_SURFACE_MENU_HEADER ? a.menu_header
+                       : surface == AG_UI_SURFACE_MENU_FOOTER ? a.menu_footer
+                                                              : a.surface;
+    if (outer.a != 1)
+    {
+        ui_box(owner, destination, bounds, paint, focus, false);
+        return;
+    }
+    // Rectangular edit edges are translation-invariant at integer pixel
+    // boundaries. Keep exact D2D corner/edge samples rather than rerendering a
+    // full-width image for every one-pixel resize. Tiny/non-field frames retain
+    // the full raster path; no calculated approximation of fractional strokes.
+    const int edge = int(std::ceil(std::max(a.border_width, a.focus_width) * scale(owner))) + 2;
+    const bool tiled =
+        n.style.role == AG_UI_AP_FIELD && bounds.right >= 2 * edge + 1 && bounds.bottom >= 2 * edge + 1;
+    const RECT raster{0, 0, tiled ? 2 * edge + 1 : bounds.right, tiled ? 2 * edge + 1 : bounds.bottom};
+    auto &image = n.frame;
+    const std::array<ag_color, 6> colors{paint.background, paint.text,  paint.secondary,
+                                         paint.border,     paint.focus, outer};
+    const auto same = [](ag_color a, ag_color b)
+    { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
+    const auto d = dpi(owner->hwnd);
+    if (!image.valid || !EqualRect(&image.bounds, &raster) || image.dpi != d || image.focus != focus ||
+        !std::equal(colors.begin(), colors.end(), image.colors.begin(), same))
+    {
+        image.valid = false;
+        if (!image.dc)
+        {
+            image.dc = CreateCompatibleDC(destination);
+            wincheck(image.dc != nullptr, L"Edit frame DC unavailable");
+        }
+        if (!image.bitmap || !EqualRect(&image.bounds, &raster))
+        {
+            BITMAPINFO info{};
+            info.bmiHeader = {sizeof(BITMAPINFOHEADER), raster.right, -raster.bottom, 1, 32, BI_RGB};
+            void *pixels{};
+            auto bitmap = CreateDIBSection(image.dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+            wincheck(bitmap != nullptr, L"Edit frame bitmap unavailable");
+            auto old = static_cast<HBITMAP>(SelectObject(image.dc, bitmap));
+            if (image.bitmap)
+                DeleteObject(image.bitmap);
+            else
+                image.original = old;
+            image.bitmap = bitmap;
+            image.bounds = raster;
+        }
+        // SaveDC drains earlier GDI copies before D2D writes this same DIB.
+        auto saved = SaveDC(image.dc);
+        wincheck(saved != 0, L"Edit frame state unavailable");
+        try
+        {
+            ui_box(owner, image.dc, raster, paint, focus, false);
+        }
+        catch (...)
+        {
+            RestoreDC(image.dc, saved);
+            throw;
+        }
+        RestoreDC(image.dc, saved);
+        image.colors = colors;
+        image.dpi = d;
+        image.focus = focus;
+        image.valid = true;
+    }
+    if (!tiled)
+    {
+        wincheck(BitBlt(destination, 0, 0, bounds.right, bounds.bottom, image.dc, 0, 0, SRCCOPY),
+                 L"Edit frame copy failed");
+        return;
+    }
+    const int right = bounds.right - edge, bottom = bounds.bottom - edge, source = edge + 1;
+    const auto previous = SetStretchBltMode(destination, COLORONCOLOR);
+    BOOL copied = BitBlt(destination, 0, 0, edge, edge, image.dc, 0, 0, SRCCOPY);
+    copied &= BitBlt(destination, right, 0, edge, edge, image.dc, source, 0, SRCCOPY);
+    copied &= BitBlt(destination, 0, bottom, edge, edge, image.dc, 0, source, SRCCOPY);
+    copied &= BitBlt(destination, right, bottom, edge, edge, image.dc, source, source, SRCCOPY);
+    copied &= StretchBlt(destination, edge, 0, right - edge, edge, image.dc, edge, 0, 1, edge, SRCCOPY);
+    copied &=
+        StretchBlt(destination, edge, bottom, right - edge, edge, image.dc, edge, source, 1, edge, SRCCOPY);
+    copied &= StretchBlt(destination, 0, edge, edge, bottom - edge, image.dc, 0, edge, edge, 1, SRCCOPY);
+    copied &=
+        StretchBlt(destination, right, edge, edge, bottom - edge, image.dc, source, edge, edge, 1, SRCCOPY);
+    SetStretchBltMode(destination, previous);
+    wincheck(copied, L"Edit frame edge copy failed");
+}
 UiPresentation::~UiPresentation()
 {
     for (auto h : label_windows)

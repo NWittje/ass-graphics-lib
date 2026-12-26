@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.24.1 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.24.2 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. Version 1.22 adds opt-in anchored transient selectors/command menus, native segmented or custom ASCII fields, colour swatches, compact transactional percent sliders, mouse-only button hover, and heading/muted/icon roles. Existing controls retain their default behaviour. The UI additions currently have native C/C++ wrappers; existing managed bindings remain compatible.
 
@@ -250,3 +250,9 @@ including dirt inherited from a parent move and rounded edit size changes. Norma
 painting reuses ready button images and preserves native text/input state. Clean
 targets create no paint work; Canvas/GPU submissions and scalar setters retain their
 queued behaviour. See docs/api.md for the presentation-barrier contract.
+
+Version 1.24.2 retains exact clipped edit-frame pixels, avoids full text-format
+resets for width-only ordinary single-line edits, and gives styled sliders one
+native layout owner with geometry-dependent endpoint probing. Public interfaces
+and native input/accessibility stay unchanged. These reduce repeated native work;
+they do not make a multi-HWND resize an atomic displayed frame.

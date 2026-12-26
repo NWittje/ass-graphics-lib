@@ -685,7 +685,7 @@ struct Control final : Object
     void appearance_changed() override;
     void appearance_metrics(const wchar_t *, float, ag_ui_metrics &) override;
     void appearance_layout();
-    void appearance_text_layout();
+    void appearance_text_layout(bool geometry_only = false);
     bool appearance_message(UINT, WPARAM, LPARAM, LRESULT &);
     bool appearance_draw_item(const DRAWITEMSTRUCT &, bool present = true);
     UiPaint appearance_colors() const;
@@ -1578,7 +1578,7 @@ struct Control final : Object
                 p->status_apply();
                 return 0;
             }
-            if (m == WM_WINDOWPOSCHANGED && p->value_label)
+            if (m == WM_WINDOWPOSCHANGED && p->value_label && !p->presentation)
             {
                 if (p->extension && p->extension->compact)
                     p->extension->layout();

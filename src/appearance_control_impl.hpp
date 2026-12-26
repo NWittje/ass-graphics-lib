@@ -84,6 +84,14 @@ RECT Control::native_layout_rect(RECT r) const
         r.bottom -= int(std::lround(n.profile.slider_stop_height * d / 96.f));
     r.right = std::max(r.left + 1, r.right);
     r.bottom = std::max(r.top + 1, r.bottom);
+    // Public bounds describe the group, not the native trackbar body. Retain its
+    // established height on ordinary placement instead of sizing it twice.
+    if (n.slider_geometry && n.slider_dpi == d && n.slider_body_height > 0 &&
+        n.slider_area_height == r.bottom - r.top)
+    {
+        r.top += int(std::lround((r.bottom - r.top) * .5f - n.slider_first.y));
+        r.bottom = r.top + n.slider_body_height;
+    }
     return r;
 }
 LRESULT Control::appearance_literal_set(const wchar_t *input)
@@ -134,12 +142,33 @@ LRESULT Control::appearance_literal_set(const wchar_t *input)
         event(AG_TEXT_CHANGED, 0);
     return TRUE;
 }
-void Control::appearance_text_layout()
+void Control::appearance_text_layout(bool geometry_only)
 {
     if (!presentation || (type != AG_EDIT && type != AG_NUMERIC) || presentation->formatting ||
         presentation->composing)
         return;
     auto &n = *presentation;
+    const auto d = dpi(hwnd);
+    const float s = d / 96.f;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    RECT format{LONG(std::lround(n.style.insets.left * s)), LONG(std::lround(n.style.insets.top * s)),
+                std::max(LONG(std::lround(n.style.insets.left * s)) + 1,
+                         client.right - LONG(std::lround(n.style.insets.right * s))),
+                std::max(LONG(std::lround(n.style.insets.top * s)) + 1,
+                         client.bottom - LONG(std::lround(n.style.insets.bottom * s)))};
+    const bool single = !(GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_MULTILINE) &&
+                        !(extension && extension->field && extension->cells);
+    if (geometry_only && single && n.edit_geometry && n.edit_dpi == d &&
+        n.edit_client.bottom == client.bottom)
+    {
+        if (!EqualRect(&format, &n.edit_format))
+            SendMessageW(hwnd, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&format));
+        n.edit_client = client;
+        n.edit_format = format;
+        return;
+    }
+    n.edit_geometry = false;
     n.formatting = true;
     struct Reset
     {
@@ -181,14 +210,6 @@ void Control::appearance_text_layout()
         extra().formatting = true;
         return;
     }
-    const float s = dpi(hwnd) / 96.f;
-    RECT client{};
-    GetClientRect(hwnd, &client);
-    RECT format{LONG(std::lround(n.style.insets.left * s)), LONG(std::lround(n.style.insets.top * s)),
-                std::max(LONG(std::lround(n.style.insets.left * s)) + 1,
-                         client.right - LONG(std::lround(n.style.insets.right * s))),
-                std::max(LONG(std::lround(n.style.insets.top * s)) + 1,
-                         client.bottom - LONG(std::lround(n.style.insets.bottom * s)))};
     SendMessageW(hwnd, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&format));
     CHARRANGE selection{};
     POINT saved_scroll{};
@@ -257,6 +278,10 @@ void Control::appearance_text_layout()
     }
     SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
     SendMessageW(hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&saved_scroll));
+    n.edit_client = client;
+    n.edit_format = format;
+    n.edit_dpi = d;
+    n.edit_geometry = single;
 }
 LRESULT CALLBACK Control::appearance_aux_proc(HWND h, UINT message, WPARAM w, LPARAM l, UINT_PTR,
                                               DWORD_PTR data) noexcept
@@ -295,7 +320,16 @@ void Control::appearance_layout()
     } reset{n.slider_layout};
     // Same-generation drag refresh exits before layout. Other captured redraws
     // must not query by changing native position or resize the active trackbar.
-    if (GetCapture() != hwnd)
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    auto group = pixels(layout_bounds, dpi(parent));
+    OffsetRect(&group, 0, -panel_scroll_offset(parent));
+    const int stop_height =
+        (n.style.flags & AG_UI_AP_SLIDER_STOPS) ? int(std::lround(a.slider_stop_height * s)) : 0;
+    const int area_height = std::max(1L, group.bottom - group.top - stop_height);
+    if (GetCapture() != hwnd &&
+        (!n.slider_geometry || n.slider_dpi != d || n.slider_client.cx != client.right ||
+         n.slider_client.cy != client.bottom || n.slider_area_height != area_height))
     {
         auto base = pixels(layout_bounds, dpi(parent));
         const int scroll_offset = panel_scroll_offset(parent);
@@ -356,18 +390,19 @@ void Control::appearance_layout()
         }
         n.slider_geometry = true;
         n.slider_dpi = d;
+        GetClientRect(hwnd, &client);
+        n.slider_client = {client.right, client.bottom};
+        n.slider_body_height = client.bottom;
+        n.slider_area_height = area_height;
     }
     RECT r{};
     GetWindowRect(hwnd, &r);
     MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&r), 2);
-    auto group = pixels(layout_bounds, dpi(parent));
-    OffsetRect(&group, 0, -panel_scroll_offset(parent));
-    const int stop_height =
-        (n.style.flags & AG_UI_AP_SLIDER_STOPS) ? int(std::lround(a.slider_stop_height * s)) : 0;
     const int area_bottom = group.bottom - stop_height;
     const bool visible = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-    SetWindowLongPtrW(value_label, GWL_STYLE,
-                      (GetWindowLongPtrW(value_label, GWL_STYLE) & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW);
+    const auto label_style = GetWindowLongPtrW(value_label, GWL_STYLE);
+    if ((label_style & SS_TYPEMASK) != SS_OWNERDRAW)
+        SetWindowLongPtrW(value_label, GWL_STYLE, (label_style & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW);
     const auto value_width = int(std::lround(a.slider_value_width * s));
     place_window(value_label, r.right + int(std::lround(a.slider_value_gap * s)), group.top, value_width,
                  area_bottom - group.top);
@@ -406,22 +441,26 @@ void Control::appearance_layout()
         {
             if (show)
             {
-                if (n.label_text_cache[i] != n.labels[i])
+                const bool changed_text = n.label_text_cache[i] != n.labels[i];
+                if (changed_text)
                 {
                     SetWindowTextW(h, n.labels[i].c_str());
                     n.label_text_cache[i] = n.labels[i];
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 const auto font = ui_font(this, AG_UI_FONT_SECONDARY).font;
-                if (n.label_font_cache[i] != font)
+                const bool changed_font = n.label_font_cache[i] != font;
+                if (changed_font)
                 {
                     SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
                     n.label_font_cache[i] = font;
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 const int x = r.left + int(std::lround(n.slider_stops[i].x));
-                const int half =
-                    int(std::ceil(ui_text_width(this, n.labels[i], AG_UI_FONT_SECONDARY) * s / 2)) + 2;
+                if (changed_text || changed_font || !n.label_half_width[i])
+                    n.label_half_width[i] =
+                        int(std::ceil(ui_text_width(this, n.labels[i], AG_UI_FONT_SECONDARY) * s / 2)) + 2;
+                const int half = n.label_half_width[i];
                 place_window(h, x - half, area_bottom, 2 * half, int(std::lround(a.slider_stop_height * s)));
             }
             show_child(h, visible && show);
@@ -874,6 +913,33 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     if (!presentation)
         return false;
     auto &n = *presentation;
+    if (type == AG_SLIDER && (m == TBM_SETRANGE || m == TBM_SETRANGEMIN || m == TBM_SETRANGEMAX ||
+                              m == TBM_SETTHUMBLENGTH || m == WM_THEMECHANGED))
+    {
+        n.slider_geometry = false;
+        result = DefSubclassProc(hwnd, m, w, l);
+        appearance_layout();
+        return true;
+    }
+    if (type == AG_SLIDER && m == WM_WINDOWPOSCHANGED)
+    {
+        const auto previous = std::exchange(n.slider_position, true);
+        struct Reset
+        {
+            bool &flag;
+            bool previous;
+            ~Reset()
+            {
+                flag = previous;
+            }
+        } reset{n.slider_position, previous};
+        // Let the native control process size first. Its nested WM_SIZE belongs
+        // to this one layout, never a second endpoint-probing pass.
+        result = DefSubclassProc(hwnd, m, w, l);
+        if (!previous)
+            appearance_layout();
+        return true;
+    }
     if (m == WM_IME_STARTCOMPOSITION)
         n.composing = true;
     if (m == WM_IME_ENDCOMPOSITION)
@@ -957,11 +1023,14 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     }
     if (m == WM_SETFONT)
     {
+        if (type == AG_SLIDER)
+            n.slider_geometry = false;
         const auto old = extra().formatting;
         extra().formatting = true;
         result = DefSubclassProc(hwnd, m, reinterpret_cast<WPARAM>(ui_font(this, n.style.font_role).font), l);
         extra().formatting = old;
         appearance_text_layout();
+        appearance_layout();
         return true;
     }
     if ((type == AG_EDIT || type == AG_NUMERIC) && m == WM_NCCALCSIZE)
@@ -977,7 +1046,16 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     }
     if ((type == AG_EDIT || type == AG_NUMERIC) && m == WM_NCPAINT)
     {
-        auto dc = GetWindowDC(hwnd);
+        // For a real HRGN GetDCEx takes the documented region ownership. The
+        // special value 1 means the entire frame; never delete either here.
+        auto dc = w == 1
+                      ? GetWindowDC(hwnd)
+                      : GetDCEx(hwnd, reinterpret_cast<HRGN>(w), DCX_WINDOW | DCX_CACHE | DCX_INTERSECTRGN);
+        if (!dc)
+        {
+            result = 0;
+            return true;
+        }
         auto saved = SaveDC(dc);
         RECT window{}, client{};
         GetWindowRect(hwnd, &window);
@@ -987,7 +1065,18 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         ExcludeClipRect(dc, origin.x - window.left, origin.y - window.top,
                         origin.x - window.left + client.right, origin.y - window.top + client.bottom);
         RECT r{0, 0, window.right - window.left, window.bottom - window.top};
-        ui_box(this, dc, r, appearance_colors(), GetFocus() == hwnd, false);
+        RECT clip{};
+        try
+        {
+            if (GetClipBox(dc, &clip) != NULLREGION && r.right > 0 && r.bottom > 0)
+                ui_frame(this, dc, r, appearance_colors(), GetFocus() == hwnd);
+        }
+        catch (...)
+        {
+            RestoreDC(dc, saved);
+            ReleaseDC(hwnd, dc);
+            throw;
+        }
         RestoreDC(dc, saved);
         ReleaseDC(hwnd, dc);
         result = 0;
@@ -998,8 +1087,9 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         if (extension && extension->transaction && !n.slider_layout)
             extension->cancel();
         result = DefSubclassProc(hwnd, m, w, l);
-        appearance_text_layout();
-        appearance_layout();
+        appearance_text_layout(true);
+        if (!n.slider_position)
+            appearance_layout();
         if (type == AG_PANEL)
         {
             if (n.style.flags & AG_UI_AP_PANEL_SCROLL)
@@ -1012,7 +1102,7 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         }
         return true;
     }
-    if ((m == WM_SHOWWINDOW || m == WM_WINDOWPOSCHANGED) && type == AG_SLIDER)
+    if (m == WM_SHOWWINDOW && type == AG_SLIDER)
         appearance_layout();
     if (type == AG_PANEL && !(n.style.flags & AG_UI_AP_PANEL_SCROLL) &&
         (m == WM_MOUSEWHEEL || m == WM_VSCROLL))

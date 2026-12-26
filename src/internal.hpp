@@ -226,6 +226,20 @@ struct Context final : Object
     HFONT font(float points = 0, bool bold = false, UINT dpi = 96);
     ComPtr<IDWriteTextFormat> format(float size, bool bold = false);
 };
+// Separate from client buffers: this image contains no native editable content.
+struct UiFrameImage
+{
+    HDC dc{};
+    HBITMAP bitmap{}, original{};
+    RECT bounds{};
+    std::array<ag_color, 6> colors{};
+    UINT dpi{};
+    bool focus{}, valid{};
+    UiFrameImage() = default;
+    UiFrameImage(const UiFrameImage &) = delete;
+    UiFrameImage &operator=(const UiFrameImage &) = delete;
+    ~UiFrameImage();
+};
 struct UiPresentation
 {
     ag_ui_appearance profile{};
@@ -247,15 +261,22 @@ struct UiPresentation
     std::array<ag_color, 5> button_colors{};
     UINT button_dpi{}, button_surface{};
     bool button_focus{}, button_selected{};
+    UiFrameImage frame;
+    RECT edit_client{}, edit_format{};
+    UINT edit_dpi{};
+    bool edit_geometry{};
     Object *owner{};
     uint32_t control_kind{};
     // Physical client coordinates from silent native setup, never paint-time probing.
     ag_point slider_first{}, slider_last{};
     std::array<ag_point, 5> slider_stops{};
-    bool slider_geometry{}, slider_layout{};
+    bool slider_geometry{}, slider_layout{}, slider_position{};
     UINT slider_dpi{};
+    SIZE slider_client{};
+    int slider_body_height{}, slider_area_height{};
     std::array<std::wstring, 5> label_text_cache;
     std::array<HFONT, 5> label_font_cache{};
+    std::array<int, 5> label_half_width{};
     HFONT value_font_cache{};
     bool hot{}, expanded{}, formatting{}, composing{}, literal_mode{}, paint_hold{};
     ~UiPresentation();
@@ -272,6 +293,7 @@ float ui_text_width(Object *, std::wstring_view, uint32_t, bool selected = false
 void ui_text(Object *, HDC, RECT, std::wstring_view, uint32_t, ag_color, uint32_t, bool selected = false,
              bool ellipsis = true, bool wrap = false);
 void ui_box(Object *, HDC, RECT, const UiPaint &, bool focus = false, bool joined = true);
+void ui_frame(Object *, HDC, RECT, const UiPaint &, bool focus);
 void ui_mark(Object *, HDC, RECT, ag_color, bool right = false);
 void ui_icon_draw(Object *, HDC, RECT, ag_color);
 void ui_line(Object *, HDC, POINT, POINT, ag_color, float);
