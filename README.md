@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.22.1 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.22.2 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. Version 1.22 adds opt-in anchored transient selectors/command menus, native segmented or custom ASCII fields, colour swatches, compact transactional percent sliders, mouse-only button hover, and heading/muted/icon roles. Existing controls retain their default behaviour. The UI additions currently have native C/C++ wrappers; existing managed bindings remain compatible.
 
@@ -205,3 +205,5 @@ Both clean configurations pass38 background test groups, including180 authored
 interaction and61 legacy Canvas checks, with installed C/C++/C# compatibility. The
 input fixture uses an inactive private desktop at144 DPI; physical mouse/mixed-DPI
 and Windows10 remain unverified. SDKs include complete contracts and producer proofs.
+
+Version 1.22.2 enforces restricted-field validation and ASCII uppercase for UI Automation replacements, preserves selections on unavailable/empty paste, and scales swatch disclosures and palette ring gaps in DIPs. Public ABI 1 is unchanged.

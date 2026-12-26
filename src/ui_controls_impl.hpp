@@ -7,8 +7,47 @@ ControlExtension::~ControlExtension()
     for (auto window : grid_windows)
         if (IsWindow(window))
             DestroyWindow(window);
-    if (disclosure_pen)
-        DeleteObject(disclosure_pen);
+}
+void paste_literal_clipboard(HWND hwnd, const ClipboardApi &api)
+{
+    std::wstring text;
+    if (!api.open(hwnd))
+        return;
+    {
+        struct Close
+        {
+            const ClipboardApi &api;
+            ~Close()
+            {
+                api.close();
+            }
+        } close{api};
+        const auto data = api.data(CF_UNICODETEXT);
+        if (!data)
+            return;
+        const auto capacity = api.size(data) / sizeof(wchar_t);
+        if (!capacity)
+            return;
+        auto ptr = static_cast<const wchar_t *>(api.lock(data));
+        if (!ptr)
+            return;
+        struct Unlock
+        {
+            const ClipboardApi &api;
+            HGLOBAL data;
+            ~Unlock()
+            {
+                api.unlock(data);
+            }
+        } unlock{api, data};
+        const auto length = wcsnlen_s(ptr, capacity);
+        if (!length || length == capacity)
+            return;
+        text.assign(ptr, length);
+    }
+    // Only a real, nonempty Unicode payload reaches the existing whole-candidate
+    // validation gate. Clipboard failure must never become selection deletion.
+    SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
 }
 void ControlExtension::emit(uint32_t kind)
 {
@@ -134,6 +173,97 @@ bool ControlExtension::insertion(std::wstring_view text) const
     const auto total =
         uint64_t(length) - std::min<uint64_t>(length, selection.cpMax - selection.cpMin) + text.size();
     return total < LONG_MAX && (!cells || total <= cells);
+}
+void ControlExtension::protect_field()
+{
+    // UIA writes through Rich Edit's text services, bypassing HWND message gates.
+    // Native protected-range notifications still run before that mutation.
+    formatting = true;
+    struct Reset
+    {
+        bool &value;
+        ~Reset()
+        {
+            value = false;
+        }
+    } reset{formatting};
+    ComPtr<IRichEditOle> ole;
+    require(SendMessageW(owner->hwnd, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())) !=
+                0,
+            L"Field text object unavailable");
+    ComPtr<ITextDocument> document;
+    check(ole.As(&document), L"Field text document unavailable");
+    check(document->Undo(tomSuspend, nullptr), L"Cannot suspend field setup undo");
+    struct Resume
+    {
+        ITextDocument *document;
+        ~Resume()
+        {
+            document->Undo(tomResume, nullptr);
+        }
+    } resume{document.Get()};
+    CHARFORMAT2W format{};
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_PROTECTED;
+    format.dwEffects = CFE_PROTECTED;
+    SendMessageW(owner->hwnd, EM_SETEVENTMASK, 0,
+                 SendMessageW(owner->hwnd, EM_GETEVENTMASK, 0, 0) | ENM_PROTECTED);
+    SendMessageW(owner->hwnd, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&format));
+    SendMessageW(owner->hwnd, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&format));
+}
+LRESULT ControlExtension::protected_edit(const ENPROTECTED &edit)
+{
+    if (formatting)
+        return 0;
+    if (edit.msg == WM_SETTEXT || edit.msg == EM_REPLACESEL)
+    {
+        const auto text = edit.lParam ? reinterpret_cast<const wchar_t *>(edit.lParam) : L"";
+        return (edit.msg == WM_SETTEXT ? valid(text) : insertion(text)) ? 0 : 1;
+    }
+    // Keyboard/paste are validated by message(); formatting, deletion and native
+    // undo keep their native semantics. Rich-text streaming is not a field API.
+    return edit.msg == EM_STREAMIN ? 1 : 0;
+}
+void ControlExtension::normalize_field()
+{
+    if (!(field_flags & AG_UI_FIELD_UPPERCASE))
+        return;
+    const auto text = owner->read_text();
+    if (text.find_first_of(L"abcdefghijklmnopqrstuvwxyz") == std::wstring::npos)
+        return;
+    // Preflight has accepted ASCII. Case conversion preserves UTF-16 positions;
+    // it joins the initiating edit semantically without an extra undo record or
+    // recursive AG_TEXT_CHANGED. UIA's native SetValue undo policy is retained.
+    formatting = true;
+    struct Reset
+    {
+        bool &value;
+        ~Reset()
+        {
+            value = false;
+        }
+    } reset{formatting};
+    ComPtr<IRichEditOle> ole;
+    require(SendMessageW(owner->hwnd, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())) !=
+                0,
+            L"Field text object unavailable");
+    ComPtr<ITextDocument> document;
+    check(ole.As(&document), L"Field text document unavailable");
+    check(document->Undo(tomSuspend, nullptr), L"Cannot suspend field normalization undo");
+    struct Resume
+    {
+        ITextDocument *document;
+        ~Resume()
+        {
+            document->Undo(tomResume, nullptr);
+        }
+    } resume{document.Get()};
+    CHARRANGE selection{};
+    SendMessageW(owner->hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    ComPtr<ITextRange> range;
+    check(document->Range(0, LONG(text.size()), &range), L"Field normalization range unavailable");
+    check(range->ChangeCase(tomUpperCase), L"Field normalization failed");
+    SendMessageW(owner->hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
 }
 LRESULT CALLBACK ControlExtension::grid_proc(HWND h, UINT message, WPARAM w, LPARAM l) noexcept
 {
@@ -401,22 +531,9 @@ void ControlExtension::draw_icon(DRAWITEMSTRUCT &item)
         const auto color =
             item.itemState & ODS_DISABLED ? owner->context->theme.muted : owner->context->theme.foreground;
         const auto rgb = RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255));
-        if (!disclosure_pen || disclosure_dpi != UINT(scale) || disclosure_color != rgb)
-        {
-            auto replacement = CreatePen(PS_SOLID, std::max(1, MulDiv(3, scale, 192)), rgb);
-            wincheck(replacement != nullptr, L"Selector chevron pen unavailable");
-            if (disclosure_pen)
-                DeleteObject(disclosure_pen);
-            disclosure_pen = replacement;
-            disclosure_dpi = scale;
-            disclosure_color = rgb;
-        }
-        SelectObject(dc, disclosure_pen);
-        int x = item.rcItem.right - MulDiv(12, scale, 96), y = (item.rcItem.top + item.rcItem.bottom) / 2;
-        const auto dx = MulDiv(5, scale, 96), dy = MulDiv(3, scale, 96);
-        MoveToEx(dc, x - dx, y - dy, nullptr);
-        LineTo(dc, x, y + dy);
-        LineTo(dc, x + dx, y - dy);
+        const int x = item.rcItem.right - MulDiv(12, scale, 96);
+        const int y = (item.rcItem.top + item.rcItem.bottom) / 2;
+        disclosure_mark.draw(dc, x, y, scale, rgb);
     }
     RestoreDC(dc, saved);
 }
@@ -509,26 +626,7 @@ bool ControlExtension::message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
         }
         if (m == WM_PASTE || m == EM_PASTESPECIAL)
         {
-            std::wstring text;
-            if (OpenClipboard(h))
-            {
-                const auto data = GetClipboardData(CF_UNICODETEXT);
-                if (data)
-                {
-                    auto ptr = static_cast<const wchar_t *>(GlobalLock(data));
-                    if (ptr)
-                    {
-                        const auto capacity = GlobalSize(data) / sizeof(wchar_t);
-                        const auto length = wcsnlen_s(ptr, capacity);
-                        if (length < capacity)
-                            text.assign(ptr, length);
-                        GlobalUnlock(data);
-                    }
-                }
-                CloseClipboard();
-                if (insertion(text))
-                    SendMessageW(h, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()));
-            }
+            paste_literal_clipboard(h);
             result = 0;
             return true;
         }
@@ -710,6 +808,7 @@ ag_result ag_ui_field_configure(ag_handle h, uint32_t cells, uint32_t flags)
             SetWindowTextW(p->hwnd, text.c_str());
             --p->silent_text;
             x.format_field();
+            x.protect_field();
         });
 }
 ag_result ag_ui_control_role_set(ag_handle h, uint32_t role)

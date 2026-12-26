@@ -244,7 +244,7 @@ struct List final : Object
             SetDCBrushColor(d.hDC,fill);SetDCPenColor(d.hDC,((v>>16&255)*299+(v>>8&255)*587+(v&255)*114)>128000?RGB(0,0,0):RGB(255,255,255));
             SelectObject(d.hDC,GetStockObject(DC_PEN));SelectObject(d.hDC,GetStockObject(DC_BRUSH));
             Ellipse(d.hDC,cx-radius,cy-radius,cx+radius,cy+radius);
-            if(current==r.id){SelectObject(d.hDC,GetStockObject(NULL_BRUSH));SetDCPenColor(d.hDC,rgb(t.accent));Ellipse(d.hDC,cx-radius-3,cy-radius-3,cx+radius+3,cy+radius+3);}
+            if(current==r.id){SelectObject(d.hDC,GetStockObject(NULL_BRUSH));SetDCPenColor(d.hDC,rgb(t.accent));const int gap=MulDiv(3,dpi(hwnd),96);Ellipse(d.hDC,cx-radius-gap,cy-radius-gap,cx+radius+gap,cy+radius+gap);}
             if(d.itemState&ODS_FOCUS) DrawFocusRect(d.hDC,&d.rcItem);
             RestoreDC(d.hDC,saved);return;
         }

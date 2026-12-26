@@ -709,6 +709,7 @@ struct Swatch final : Object
     uint64_t id{}, generation{};
     uint64_t settlement{};
     uint32_t srgb{};
+    DisclosureMark disclosure_mark;
     int32_t selected{-1};
     bool disclosure{}, busy{}, silent{}, accepted{};
     ag_ui_control_fn callback{};
@@ -792,17 +793,28 @@ struct Swatch final : Object
                               : RGB(255, 255, 255));
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
-        const int radius = MulDiv(13, dpi(hwnd), 96), cx = (item.rcItem.left + item.rcItem.right) / 2,
-                  cy = (item.rcItem.top + item.rcItem.bottom) / 2;
+        const UINT scale = dpi(hwnd);
+        const int radius = MulDiv(13, scale, 96);
+        const int width = item.rcItem.right - item.rcItem.left;
+        const int cy = (item.rcItem.top + item.rcItem.bottom) / 2;
+        const bool compact = width < MulDiv(40, scale, 96);
+        int cx = (item.rcItem.left + item.rcItem.right) / 2;
+        int arrow = item.rcItem.right - MulDiv(12, scale, 96);
+        if (disclosure && width < MulDiv(64, scale, 96))
+        {
+            // Fit the 26-DIP disc and a separate mark within a 36-DIP target.
+            const int dx = MulDiv(compact ? 3 : 5, scale, 96);
+            const int gap = MulDiv(2, scale, 96);
+            const int left = item.rcItem.left + (width - 2 * radius - gap - 2 * dx) / 2;
+            cx = left + radius;
+            arrow = left + 2 * radius + gap + dx;
+        }
         Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
         if (disclosure)
         {
-            auto fg = context->theme.foreground;
-            SetDCPenColor(dc, RGB(BYTE(fg.r * 255), BYTE(fg.g * 255), BYTE(fg.b * 255)));
-            int x = item.rcItem.right - MulDiv(3, dpi(hwnd), 96);
-            MoveToEx(dc, x - 4, cy - 1, nullptr);
-            LineTo(dc, x - 2, cy + 1);
-            LineTo(dc, x, cy - 1);
+            const auto fg = item.itemState & ODS_DISABLED ? context->theme.muted : context->theme.foreground;
+            disclosure_mark.draw(dc, arrow, cy, scale,
+                                 RGB(BYTE(fg.r * 255), BYTE(fg.g * 255), BYTE(fg.b * 255)), compact);
         }
         if (item.itemState & ODS_FOCUS)
             DrawFocusRect(dc, &item.rcItem);

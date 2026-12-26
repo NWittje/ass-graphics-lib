@@ -92,6 +92,10 @@ extern "C"
        cells=0: ordinary single-line printable ASCII excluding '|', no application
        length cap (native LONG_MAX-1 resource limit). Whole invalid insertion is
        rejected, not truncated. Empty is valid. Native selection/clipboard remain.
+       UIA ValuePattern replacement observes the same repertoire/ASCII uppercase.
+       Invalid candidates fail before mutation; AG_TEXT_CHANGED sees canonical text
+       once. Valid UIA SetValue retains native reset-undo semantics. Unavailable,
+       non-text and empty clipboard payloads leave selection/text/undo untouched.
        Programmatic setters are silent and must also meet the configured repertoire. */
     AG_API ag_result ag_ui_field_configure(ag_handle control, uint32_t cells, uint32_t flags);
     enum ag_ui_control_role

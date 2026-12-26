@@ -492,9 +492,7 @@ struct ControlExtension
     std::array<HWND,7> grid_windows{};
     RECT grid_bounds{};
     int cell_extent{};
-    HPEN disclosure_pen{};
-    UINT disclosure_dpi{};
-    COLORREF disclosure_color{CLR_INVALID};
+    DisclosureMark disclosure_mark;
     uint64_t generation{};
     ag_ui_control_fn callback{};
     void *user{};
@@ -508,6 +506,9 @@ struct ControlExtension
     void label();
     void layout();
     void format_field();
+    void protect_field();
+    void normalize_field();
+    LRESULT protected_edit(const ENPROTECTED &);
     void layout_grid();
     void paint_grid(HDC);
     static LRESULT CALLBACK grid_proc(HWND,UINT,WPARAM,LPARAM) noexcept;
@@ -1195,7 +1196,9 @@ struct Control final : Object
                     // They update presentation, never the caller's text model.
                     if(!p->extension->formatting)
                     {
+                        p->extension->normalize_field();
                         p->extension->format_field();
+                        p->extension->protect_field();
                         if (!p->silent_text && (p->event_flags & AG_CONTROL_NOTIFY_TEXT))
                             p->event(AG_TEXT_CHANGED, 0);
                     }
@@ -1216,6 +1219,9 @@ struct Control final : Object
                 if (p->extension && p->extension->compact) p->extension->preview();
                 else {p->update_label();p->event(AG_VALUE_CHANGED, p->value());}
             }
+            else if (m == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->hwndFrom == p->hwnd &&
+                     reinterpret_cast<NMHDR *>(l)->code == EN_PROTECTED && p->extension && p->extension->field)
+                return p->extension->protected_edit(*reinterpret_cast<ENPROTECTED *>(l));
             else if (m == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->hwndFrom == p->hwnd &&
                      reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE)
             {

@@ -363,4 +363,39 @@ struct Surface : Object
     }
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM) noexcept;
 };
+// Injectable OS boundary for owned tests; production uses the default Win32 calls.
+struct ClipboardApi
+{
+    decltype(&OpenClipboard) open = OpenClipboard;
+    decltype(&CloseClipboard) close = CloseClipboard;
+    decltype(&GetClipboardData) data = GetClipboardData;
+    decltype(&GlobalLock) lock = GlobalLock;
+    decltype(&GlobalUnlock) unlock = GlobalUnlock;
+    decltype(&GlobalSize) size = GlobalSize;
+};
+void paste_literal_clipboard(HWND, const ClipboardApi & = {});
+struct DisclosureMark
+{
+    HPEN pen{};
+    UINT scale{};
+    COLORREF color{CLR_INVALID};
+    ~DisclosureMark() { if (pen) DeleteObject(pen); }
+    void draw(HDC dc, int x, int y, UINT dpi, COLORREF rgb, bool compact = false)
+    {
+        if (!pen || scale != dpi || color != rgb)
+        {
+            auto next = CreatePen(PS_SOLID, std::max(1, MulDiv(3, dpi, 192)), rgb);
+            wincheck(next != nullptr, L"Disclosure pen unavailable");
+            if (pen) DeleteObject(pen);
+            pen = next; scale = dpi; color = rgb;
+        }
+        const auto old = SelectObject(dc, pen);
+        const auto dx = MulDiv(compact ? 3 : 5, dpi, 96);
+        const auto dy = MulDiv(compact ? 2 : 3, dpi, 96);
+        MoveToEx(dc, x - dx, y - dy, nullptr);
+        LineTo(dc, x, y + dy);
+        LineTo(dc, x + dx, y - dy);
+        SelectObject(dc, old);
+    }
+};
 } // namespace ag
