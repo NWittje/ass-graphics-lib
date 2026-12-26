@@ -3,6 +3,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "ass_graphics/ass_graphics.h"
+#include "ass_graphics/appearance.h"
+#include <tuple>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -118,12 +120,21 @@ enum class Kind
     Scene,
     Settings,
     Path,
-    Display, DisplayCandidate, OrderedProgram, OrderedImage, D3D11Device, D3D11Surface, UiList, UiPopup, UiSwatch
+    Display,
+    DisplayCandidate,
+    OrderedProgram,
+    OrderedImage,
+    D3D11Device,
+    D3D11Surface,
+    UiList,
+    UiPopup,
+    UiSwatch
 };
 struct Context;
 struct Object;
-bool ui_tooltips_suppressed(Object*) noexcept;
-bool control_tooltip_suppressed(Object*) noexcept;
+struct UiPresentation;
+bool ui_tooltips_suppressed(Object *) noexcept;
+bool control_tooltip_suppressed(Object *) noexcept;
 struct UiCallbackScope
 {
     Object *previous;
@@ -141,17 +152,37 @@ struct Object
     std::wstring tooltip_text;
     ag_rect layout_bounds{};
     bool has_bounds{};
+    std::shared_ptr<UiPresentation> presentation;
     ag_context_fn context_callback{};
     void *context_user{};
     Object(Kind k, Context *c);
     virtual ~Object();
-    virtual bool callback_active() const { return false; }
+    virtual bool callback_active() const
+    {
+        return false;
+    }
     // Internal HWND sizing only: public logical bounds and ABI remain unchanged.
-    virtual int native_layout_height(int requested) const { return requested; }
+    virtual int native_layout_height(int requested) const
+    {
+        return requested;
+    }
+    virtual RECT native_layout_rect(RECT r) const
+    {
+        r.bottom = r.top + native_layout_height(r.bottom - r.top);
+        return r;
+    }
+    virtual void appearance_changed();
+    virtual void appearance_metrics(const wchar_t *, float, ag_ui_metrics &);
     void ui() const
     {
         require(GetCurrentThreadId() == thread, L"Operation requires owning UI thread", RPC_E_WRONG_THREAD);
     }
+};
+struct UiFontData
+{
+    HFONT font{};
+    ag_ui_font_metrics metrics{};
+    std::array<int, 10> digits{};
 };
 struct Context final : Object
 {
@@ -159,6 +190,7 @@ struct Context final : Object
     std::vector<std::weak_ptr<D3D11Gpu>> d3d11_devices;
     bool com_initialized{};
     ag_theme theme{};
+    std::wstring requested_font_family;
     ComPtr<ID2D1Factory1> d2d;
     ComPtr<IDWriteFactory5> write;
     ComPtr<IDWriteInMemoryFontFileLoader> loader;
@@ -170,6 +202,9 @@ struct Context final : Object
     std::array<const void *, 2> font_bytes{};
     std::array<uint32_t, 2> font_sizes{};
     std::map<uint64_t, HFONT> fonts;
+    std::map<std::tuple<std::wstring, uint32_t, uint32_t, UINT>, UiFontData> ui_fonts;
+    ComPtr<ID2D1DCRenderTarget> control_dc;
+    ComPtr<ID2D1SolidColorBrush> control_brush;
     std::vector<Object *> objects;
     HWND reaper{};
     HMODULE rich_edit{}; // System control module; released after all context children.
@@ -179,6 +214,63 @@ struct Context final : Object
     const wchar_t *edit_class();
     HFONT font(float points = 0, bool bold = false, UINT dpi = 96);
     ComPtr<IDWriteTextFormat> format(float size, bool bold = false);
+};
+struct UiPresentation
+{
+    ag_ui_appearance profile{};
+    ag_ui_presentation style{};
+    ComPtr<ID2D1PathGeometry> icon;
+    ag_ui_icon_layout icon_layout{};
+    std::array<std::wstring, 5> labels;
+    std::array<double, 5> label_values{};
+    std::array<HWND, 5> label_windows{};
+    uint32_t label_count{};
+    std::wstring caption, value_text;
+    std::array<const UiFontData *, AG_UI_FONT_ROLE_COUNT * 2> font_cache{};
+    UINT font_dpi{};
+    Object *owner{};
+    uint32_t control_kind{};
+    bool hot{}, expanded{}, formatting{}, composing{}, literal_mode{};
+    ~UiPresentation();
+};
+struct UiPaint
+{
+    ag_color background, text, secondary, border, focus;
+};
+std::shared_ptr<UiPresentation> ui_copy_presentation(const ag_ui_appearance *, const ag_ui_presentation *);
+uint32_t ui_surface(Object *);
+UiPaint ui_paint(Object *, bool selected = false, bool hot = false, bool disabled = false);
+const UiFontData &ui_font(Object *, uint32_t role, bool selected = false);
+float ui_text_width(Object *, std::wstring_view, uint32_t, bool selected = false);
+void ui_text(Object *, HDC, RECT, std::wstring_view, uint32_t, ag_color, uint32_t, bool selected = false,
+             bool ellipsis = true, bool wrap = false);
+void ui_box(Object *, HDC, RECT, const UiPaint &, bool focus = false, bool joined = true);
+void ui_mark(Object *, HDC, RECT, ag_color, bool right = false);
+void ui_icon_draw(Object *, HDC, RECT, ag_color);
+void ui_line(Object *, HDC, POINT, POINT, ag_color, float);
+void ui_circle(Object *, HDC, RECT, ag_color, ag_color, float);
+void ui_metrics_base(Object *, const wchar_t *, float, ag_ui_metrics &);
+void ui_invalidate(Object *);
+ComPtr<ID2D1PathGeometry> ui_path_geometry(ag_handle, Context *);
+class UiPaintSession
+{
+    Object *owner{};
+    Context *context{};
+    ID2D1DCRenderTarget *target{};
+    RECT bounds{};
+    bool active{};
+    D2D1_RECT_F rect(RECT) const;
+
+  public:
+    UiPaintSession(Object *, HDC, RECT);
+    ~UiPaintSession();
+    void finish();
+    void fill(RECT, ag_color);
+    void box(RECT, const UiPaint &, bool focus = false, bool joined = true);
+    void line(POINT, POINT, ag_color, float);
+    void circle(RECT, ag_color, ag_color, float);
+    void mark(RECT, ag_color, bool right = false);
+    void icon(RECT, ag_color);
 };
 template <class T> T *get(ag_handle h, Kind k)
 {
@@ -242,14 +334,20 @@ constexpr UINT dispatch_message = WM_APP + 0x321;
 int panel_scroll_offset(HWND parent) noexcept;
 struct Snapshot
 {
-    struct PathDraw { ComPtr<ID2D1PathGeometry> geometry; ComPtr<ID2D1StrokeStyle> style; bool fill{}; };
+    struct PathDraw
+    {
+        ComPtr<ID2D1PathGeometry> geometry;
+        ComPtr<ID2D1StrokeStyle> style;
+        bool fill{};
+    };
     std::vector<ag_draw> commands;
     std::vector<ag_point> points;
     std::vector<PathDraw> retained_paths;
 };
 bool context_request(Object *, LPARAM);
-Snapshot copy_snapshot(Context *, const ag_draw *, uint32_t, const ag_point *, uint32_t, const ag_path_draw *, uint32_t);
-void validate_snapshot(const ag_draw *, uint32_t, const ag_point *, uint32_t, uint32_t path_count=0);
+Snapshot copy_snapshot(Context *, const ag_draw *, uint32_t, const ag_point *, uint32_t, const ag_path_draw *,
+                       uint32_t);
+void validate_snapshot(const ag_draw *, uint32_t, const ag_point *, uint32_t, uint32_t path_count = 0);
 void save_pixels(Context *, const wchar_t *, UINT, UINT, UINT, const BYTE *, float);
 void save_bitmap(Context *, const wchar_t *, IWICBitmapSource *, float);
 // WM_SETREDRAW(TRUE) adds WS_VISIBLE. Restore only suppression that we own;
@@ -260,13 +358,18 @@ struct RedrawGuard
     bool suppressed;
     explicit RedrawGuard(HWND h) : hwnd(h), suppressed((GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE) != 0)
     {
-        if (suppressed) SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
+        if (suppressed)
+            SendMessageW(hwnd, WM_SETREDRAW, FALSE, 0);
     }
     void restore() noexcept
     {
-        if (std::exchange(suppressed, false)) SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
+        if (std::exchange(suppressed, false))
+            SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
     }
-    ~RedrawGuard() { restore(); }
+    ~RedrawGuard()
+    {
+        restore();
+    }
 };
 struct Painter
 {
@@ -309,26 +412,34 @@ struct Surface : Object
     unsigned recovery_attempt{};
     static bool recoverable(HRESULT hr) noexcept
     {
-        return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+        return hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED ||
+               hr == DXGI_ERROR_DEVICE_RESET;
     }
     bool recovery_visible() const noexcept;
     void stop_recovery() noexcept;
     void record_paint(HRESULT) noexcept;
-    void record_nonpaint(HRESULT result) noexcept { if (FAILED(result)) last_result = result; }
+    void record_nonpaint(HRESULT result) noexcept
+    {
+        if (FAILED(result))
+            last_result = result;
+    }
     std::shared_ptr<CanvasInteraction> interaction;
-    uint64_t interaction_sequence{},interaction_serial{};
-    bool interaction_message(UINT,WPARAM,LPARAM,LRESULT&) noexcept;
+    uint64_t interaction_sequence{}, interaction_serial{};
+    bool interaction_message(UINT, WPARAM, LPARAM, LRESULT &) noexcept;
     void interaction_dispose() noexcept;
     void interaction_cancel(uint32_t) noexcept;
     void interaction_notify() noexcept;
     ag_canvas_pointer_fn pointer_callback{};
-    void* pointer_user{};
+    void *pointer_user{};
     bool pointer_pressed{};
     ag_point pointer_last{};
     unsigned pointer_dispatch_depth{};
     bool pointer_busy{}, pointer_disposing{}, pointer_cancel_pending{};
     std::vector<HWND> pointer_ancestors;
-    bool callback_active() const override { return pointer_dispatch_depth || pointer_busy || pointer_disposing; }
+    bool callback_active() const override
+    {
+        return pointer_dispatch_depth || pointer_busy || pointer_disposing;
+    }
     void emit_pointer(uint32_t, ag_point) noexcept;
     void cancel_pointer() noexcept;
     void detach_pointer_ancestors() noexcept;
@@ -336,8 +447,11 @@ struct Surface : Object
     void dispose_pointer() noexcept;
     static LRESULT CALLBACK ancestor_pointer_proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
     Surface(Kind k, Context *c) : Object(k, c) {}
-    virtual void timer(UINT_PTR){}
-    virtual void get_metrics(ag_metrics &out){out=metrics;}
+    virtual void timer(UINT_PTR) {}
+    virtual void get_metrics(ag_metrics &out)
+    {
+        out = metrics;
+    }
     virtual void paint() = 0;
     virtual void resize() = 0;
     virtual void reset() = 0;
@@ -379,15 +493,22 @@ struct DisclosureMark
     HPEN pen{};
     UINT scale{};
     COLORREF color{CLR_INVALID};
-    ~DisclosureMark() { if (pen) DeleteObject(pen); }
+    ~DisclosureMark()
+    {
+        if (pen)
+            DeleteObject(pen);
+    }
     void draw(HDC dc, int x, int y, UINT dpi, COLORREF rgb, bool compact = false)
     {
         if (!pen || scale != dpi || color != rgb)
         {
             auto next = CreatePen(PS_SOLID, std::max(1, MulDiv(3, dpi, 192)), rgb);
             wincheck(next != nullptr, L"Disclosure pen unavailable");
-            if (pen) DeleteObject(pen);
-            pen = next; scale = dpi; color = rgb;
+            if (pen)
+                DeleteObject(pen);
+            pen = next;
+            scale = dpi;
+            color = rgb;
         }
         const auto old = SelectObject(dc, pen);
         const auto dx = MulDiv(compact ? 3 : 5, dpi, 96);

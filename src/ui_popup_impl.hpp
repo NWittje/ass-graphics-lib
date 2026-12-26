@@ -8,7 +8,9 @@ thread_local std::vector<Popup *> popup_bindings;
 struct Popup final : Object
 {
     Object *anchor_object{};
-    HWND anchor{}, previous_focus{}, header{};
+    HWND anchor{}, previous_focus{}, header{}, header_secondary{}, destination{};
+    std::wstring header_text, secondary_text, destination_text;
+    float palette_column_width{};
     std::vector<HWND> ancestors;
     std::unique_ptr<List> list;
     ag_handle editor{};
@@ -75,6 +77,11 @@ struct Popup final : Object
         if (!open)
             return;
         open = false;
+        if (anchor_object && anchor_object->presentation)
+        {
+            anchor_object->presentation->expanded = false;
+            ui_invalidate(anchor_object);
+        }
         if (active_popup == this)
             active_popup = nullptr;
         if (list)
@@ -115,7 +122,8 @@ struct Popup final : Object
     static void __cdecl button_event(void *user, uint32_t index, uint32_t kind, double)
     {
         auto p = static_cast<Popup *>(user);
-        if (p->open && kind == AG_CLICK && index < p->action_count)
+        if (p->open && kind == AG_CLICK && index < p->action_count &&
+            IsWindowEnabled(object(p->buttons[index])->hwnd))
             p->emit(AG_UI_POPUP_ACTION, 0, 0, p->action_ids[index]);
     }
     bool source_visible()
@@ -163,9 +171,15 @@ struct Popup final : Object
         wincheck(GetMonitorInfoW(MonitorFromRect(&source_rect, MONITOR_DEFAULTTONEAREST), &monitor),
                  L"Popup work area unavailable");
         const auto scale = use_popup_dpi ? dpi(hwnd) : dpi(anchor);
-        const int gap = MulDiv(6, scale, 96), padding = MulDiv(4, scale, 96);
-        const int head = GetWindowTextLengthW(header) ? MulDiv(28, scale, 96) : 0;
-        const int footer = (action_count || editing) ? MulDiv(34, scale, 96) : 0;
+        const int gap = MulDiv(6, scale, 96),
+                  padding = presentation && !horizontal ? 0 : MulDiv(4, scale, 96);
+        const int head = presentation
+                             ? (!header_text.empty() || !secondary_text.empty() ? MulDiv(44, scale, 96) : 0)
+                         : GetWindowTextLengthW(header) ? MulDiv(28, scale, 96)
+                                                        : 0;
+        const int destination_height = presentation && !destination_text.empty() ? MulDiv(26, scale, 96) : 0;
+        const int action_height = (action_count || editing) ? MulDiv(presentation ? 53 : 34, scale, 96) : 0;
+        const int footer = destination_height + action_height;
         const int row = std::max(1, int(std::lround(row_height * scale / 96.f)));
         const int w =
             std::min(int(std::lround(width * scale / 96.f)), int(monitor.rcWork.right - monitor.rcWork.left));
@@ -208,27 +222,104 @@ struct Popup final : Object
                   std::max(source_rect.left, panel_rect.left), source_rect.bottom};
         if (flags & AG_UI_POPUP_BELOW)
             bridge = {source_rect.left, source_rect.bottom, source_rect.right, panel_rect.top};
-        MoveWindow(header, padding, padding, w - 2 * padding, head, TRUE);
+        const int inset = presentation ? MulDiv(10, scale, 96) : padding;
+        const int secondary_width =
+            presentation && !secondary_text.empty()
+                ? std::min((w - 2 * inset) / 2,
+                           int(std::ceil(ui_text_width(this, secondary_text, AG_UI_FONT_SECONDARY) * scale /
+                                         96.f)) +
+                               2 * inset)
+                : 0;
+        MoveWindow(header, padding, padding, w - 2 * padding - secondary_width, head, TRUE);
+        if (header_secondary)
+        {
+            ShowWindow(header_secondary, head && !secondary_text.empty() ? SW_SHOWNA : SW_HIDE);
+            MoveWindow(header_secondary, w - padding - secondary_width, padding, secondary_width, head, TRUE);
+        }
+        if (destination)
+        {
+            ShowWindow(destination, destination_height ? SW_SHOWNA : SW_HIDE);
+            MoveWindow(destination, padding, height - footer, w - 2 * padding, destination_height, TRUE);
+        }
         MoveWindow(list->hwnd, padding, padding + head, w - 2 * padding,
                    std::max(1, height - head - footer - 2 * padding), TRUE);
         if (horizontal)
-            SendMessageW(list->hwnd, LB_SETCOLUMNWIDTH, row, 0);
+            SendMessageW(list->hwnd, LB_SETCOLUMNWIDTH,
+                         palette_column_width > 0 ? std::lround(palette_column_width * scale / 96.f) : row,
+                         0);
+        const int action_gap = presentation ? MulDiv(8, scale, 96) : 0;
+        const int action_padding = presentation ? MulDiv(10, scale, 96) : padding;
+        const int button_width =
+            action_count ? (w - 2 * action_padding - int(action_count - 1) * action_gap) / int(action_count)
+                         : 0;
+        const int button_top = height - action_height + (presentation ? MulDiv(10, scale, 96) : 0);
+        const int button_height = presentation ? MulDiv(33, scale, 96) : action_height - padding;
         for (uint32_t i = 0; i < 3; ++i)
             if (buttons[i])
             {
-                const auto h = object(buttons[i])->hwnd;
+                auto h = object(buttons[i])->hwnd;
                 ShowWindow(h, !editing && i < action_count ? SW_SHOWNA : SW_HIDE);
                 if (!editing && i < action_count)
-                    MoveWindow(h, padding + int(i) * (w - 2 * padding) / int(action_count), height - footer,
-                               (w - 2 * padding) / int(action_count), footer - padding, TRUE);
+                    MoveWindow(h, action_padding + int(i) * (button_width + action_gap), button_top,
+                               button_width, button_height, TRUE);
             }
         if (editor)
         {
             auto h = object(editor)->hwnd;
             ShowWindow(h, editing ? SW_SHOWNA : SW_HIDE);
             if (editing)
-                MoveWindow(h, padding, height - footer, w - 2 * padding, footer - padding, TRUE);
+                MoveWindow(h, action_padding, button_top, w - 2 * action_padding, button_height, TRUE);
         }
+    }
+
+    void appearance_changed() override
+    {
+        auto &n = *presentation;
+        n.owner = this;
+        n.style.role = AG_UI_AP_LIST;
+        n.style.surface = AG_UI_SURFACE_WHITE;
+        if (!header_secondary)
+            header_secondary = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOPREFIX, 0, 0,
+                                               1, 1, hwnd, nullptr, module(), nullptr);
+        if (!destination)
+            destination = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW | SS_NOPREFIX, 0, 0, 1,
+                                          1, hwnd, nullptr, module(), nullptr);
+        wincheck(header_secondary && destination, L"Popup caption creation failed");
+        SetWindowLongPtrW(header, GWL_STYLE,
+                          (GetWindowLongPtrW(header, GWL_STYLE) & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW |
+                              SS_NOPREFIX);
+        if (header_text.empty())
+        {
+            header_text.resize(size_t(GetWindowTextLengthW(header)) + 1);
+            header_text.resize(GetWindowTextW(header, header_text.data(), int(header_text.size())));
+        }
+        auto style = n.style;
+        style.font_role = AG_UI_FONT_DATA;
+        list->presentation = ui_copy_presentation(&n.profile, &style);
+        list->appearance_changed();
+        if (editor)
+        {
+            check(ag_ui_presentation_defaults(AG_UI_AP_FIELD, &style), L"Popup edit defaults failed");
+            check(ag_ui_presentation_set(editor, &n.profile, &style), L"Popup edit appearance failed");
+        }
+        for (auto h : buttons)
+            if (h)
+            {
+                check(ag_ui_presentation_defaults(AG_UI_AP_BUTTON, &style), L"Popup action defaults failed");
+                style.surface = AG_UI_SURFACE_MENU_FOOTER;
+                style.insets = {6, 3, 6, 3};
+                check(ag_ui_presentation_set(h, &n.profile, &style), L"Popup action appearance failed");
+            }
+        Object::appearance_changed();
+        position();
+    }
+    void appearance_metrics(const wchar_t *text, float available, ag_ui_metrics &m) override
+    {
+        ui_metrics_base(this, text, available, m);
+        list->appearance_metrics(nullptr, available, m);
+        m.preferred.x = std::max(m.preferred.x, width);
+        m.preferred.y += float((!header_text.empty() || !secondary_text.empty() ? 44 : 0) +
+                               (destination_text.empty() ? 0 : 26) + (action_count || editing ? 53 : 0) + 8);
     }
     static int64_t cross(POINT a, POINT b, POINT p)
     {
@@ -340,13 +431,82 @@ struct Popup final : Object
         {
             if (m == WM_ERASEBKGND)
             {
-                auto c = p->context->theme.background;
+                auto c = p->presentation ? p->presentation->profile.surface : p->context->theme.background;
                 SetDCBrushColor(reinterpret_cast<HDC>(w),
                                 RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)));
                 RECT r{};
                 GetClientRect(h, &r);
                 FillRect(reinterpret_cast<HDC>(w), &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
                 return 1;
+            }
+            if (p->presentation && m == WM_DRAWITEM && l)
+            {
+                auto item = reinterpret_cast<DRAWITEMSTRUCT *>(l);
+                uint32_t role{};
+                std::wstring_view text;
+                if (item->hwndItem == p->header)
+                {
+                    role = AG_UI_FONT_MENU;
+                    text = p->header_text;
+                }
+                else if (item->hwndItem == p->header_secondary)
+                {
+                    role = AG_UI_FONT_SECONDARY;
+                    text = p->secondary_text;
+                }
+                else if (item->hwndItem == p->destination)
+                {
+                    role = AG_UI_FONT_SECONDARY;
+                    text = p->destination_text;
+                }
+                else
+                    return DefWindowProcW(h, m, w, l);
+                auto &a = p->presentation->profile;
+                UiPaintSession draw(p, item->hDC, item->rcItem);
+                draw.fill(item->rcItem, item->hwndItem == p->destination ? a.menu_footer : a.menu_header);
+                draw.finish();
+                auto box = item->rcItem;
+                const LONG inset = MulDiv(10, dpi(h), 96);
+                box.left += inset;
+                box.right -= inset;
+                if (item->hwndItem == p->header_secondary)
+                {
+                    const auto &primary = ui_font(p, AG_UI_FONT_MENU, true).metrics;
+                    const auto &secondary = ui_font(p, AG_UI_FONT_SECONDARY).metrics;
+                    const float scale = dpi(h) / 96.f;
+                    const auto baseline =
+                        box.top + LONG(std::lround((box.bottom - box.top - primary.line_height * scale) / 2 +
+                                                   primary.ascent * scale));
+                    box.top = baseline - LONG(std::lround(secondary.ascent * scale));
+                    box.bottom = box.top + LONG(std::lround(secondary.line_height * scale));
+                }
+                ui_text(p, item->hDC, box, text, role, role == AG_UI_FONT_MENU ? a.text : a.secondary,
+                        item->hwndItem == p->header_secondary ? AG_UI_ALIGN_RIGHT : AG_UI_ALIGN_LEFT,
+                        role == AG_UI_FONT_MENU, true);
+                return TRUE;
+            }
+            if (p->presentation && (m == WM_PAINT || m == WM_PRINTCLIENT))
+            {
+                PAINTSTRUCT ps{};
+                auto dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : BeginPaint(h, &ps);
+                RECT r{};
+                GetClientRect(h, &r);
+                UiPaintSession draw(p, dc, r);
+                draw.box(r, ui_paint(p, false, false, false), false, false);
+                if (p->action_count || p->editing || !p->destination_text.empty())
+                {
+                    const int footer = MulDiv((p->action_count || p->editing ? 53 : 0) +
+                                                  (!p->destination_text.empty() ? 26 : 0),
+                                              dpi(h), 96);
+                    RECT area{1, std::max(1L, r.bottom - footer), r.right - 1, r.bottom - 1};
+                    draw.fill(area, p->presentation->profile.menu_footer);
+                    draw.line({area.left, area.top}, {area.right, area.top}, p->presentation->profile.rule,
+                              1);
+                }
+                draw.finish();
+                if (m == WM_PAINT)
+                    EndPaint(h, &ps);
+                return 0;
             }
             if (m == WM_CTLCOLORSTATIC)
             {
@@ -418,6 +578,20 @@ struct Popup final : Object
                      L"Popup source tracking failed");
         }
         popup_bindings.push_back(this);
+        if (source->presentation)
+        {
+            auto style = source->presentation->style;
+            style.role = AG_UI_AP_LIST;
+            style.surface = AG_UI_SURFACE_WHITE;
+            style.font_role = AG_UI_FONT_DATA;
+            style.flags = AG_UI_AP_ELLIPSIS | AG_UI_AP_HATCH_MUTED;
+            style.insets = {14, 8, 14, 8};
+            style.disclosure = AG_UI_DISCLOSURE_NONE;
+            style.segment = AG_UI_SEGMENT_NONE;
+            style.expanded = 0;
+            presentation = ui_copy_presentation(&source->presentation->profile, &style);
+            appearance_changed();
+        }
     }
     void show(bool keys)
     {
@@ -435,6 +609,11 @@ struct Popup final : Object
         transit = false;
         position();
         open = true;
+        if (anchor_object && anchor_object->presentation)
+        {
+            anchor_object->presentation->expanded = true;
+            ui_invalidate(anchor_object);
+        }
         active_popup = this;
         for (auto object : context->objects)
             if (object->tooltip)
@@ -631,7 +810,14 @@ ag_result ag_ui_popup_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t cou
             p->list->current = selected;
             p->action_count = action_count;
             p->action_ids = ids;
-            SetWindowTextW(p->header, header ? header : L"");
+            p->header_text = header ? header : L"";
+            p->secondary_text.clear();
+            p->destination_text.clear();
+            SetWindowTextW(p->header, p->header_text.c_str());
+            if (p->header_secondary)
+                SetWindowTextW(p->header_secondary, L"");
+            if (p->destination)
+                SetWindowTextW(p->destination, L"");
             for (uint32_t i = 0; i < action_count; ++i)
             {
                 if (!p->buttons[i])
@@ -646,6 +832,83 @@ ag_result ag_ui_popup_bind(ag_handle h, const ag_ui_list_row *rows, uint32_t cou
                     check(ag_control_style(p->buttons[i], AG_STYLE_FLAT), L"Popup action theme failed");
                 }
                 check(ag_control_text_set(p->buttons[i], labels[i].c_str()), L"Popup action label failed");
+                check(ag_control_enabled(p->buttons[i], 1), L"Popup action enable failed");
+                if (p->presentation)
+                {
+                    ag_ui_presentation style{};
+                    check(ag_ui_presentation_defaults(AG_UI_AP_BUTTON, &style),
+                          L"Popup action defaults failed");
+                    style.surface = AG_UI_SURFACE_MENU_FOOTER;
+                    style.insets = {6, 3, 6, 3};
+                    check(ag_ui_presentation_set(p->buttons[i], &p->presentation->profile, &style),
+                          L"Popup action appearance failed");
+                    check(ag_ui_icon_set(p->buttons[i], nullptr, nullptr), L"Popup action icon reset failed");
+                }
+            }
+            p->position();
+        });
+}
+ag_result ag_ui_popup_bind_ex(ag_handle h, const ag_ui_popup_content *content)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Popup>(h, Kind::UiPopup);
+            p->mutable_session();
+            require(p->presentation && content && content->size == sizeof(*content) &&
+                        content->version == 1 && content->action_count <= 3 &&
+                        (!content->action_count || content->actions),
+                    L"Invalid styled popup content");
+            std::array<ag_ui_popup_action, 3> actions{};
+            std::array<std::wstring, 3> names;
+            std::array<ComPtr<ID2D1PathGeometry>, 3> icons;
+            std::array<ag_ui_icon_layout, 3> layouts{};
+            std::array<uint32_t, 3> roles{};
+            std::array<bool, 3> enabled{};
+            std::wstring header = content->header ? content->header : L"",
+                         secondary = content->secondary ? content->secondary : L"",
+                         destination = content->destination ? content->destination : L"";
+            for (uint32_t i = 0; i < content->action_count; ++i)
+            {
+                const auto &a = content->actions[i];
+                require(a.label && a.enabled <= 1 && a.role <= AG_UI_AP_DANGER,
+                        L"Invalid popup action appearance");
+                names[i] = a.label;
+                actions[i] = {a.id, names[i].c_str()};
+                roles[i] = a.role ? a.role : AG_UI_AP_BUTTON;
+                enabled[i] = a.enabled != 0;
+                if (a.icon_path)
+                {
+                    auto &v = a.icon;
+                    require(v.size == sizeof(v) && v.version == 1 && v.placement >= 1 && v.placement <= 2 &&
+                                v.view_box.right > v.view_box.left && v.view_box.bottom > v.view_box.top &&
+                                v.width > 0 && v.height > 0 && v.stroke_width >= 0,
+                            L"Invalid popup icon");
+                    icons[i] = ui_path_geometry(a.icon_path, p->context);
+                    layouts[i] = v;
+                }
+            }
+            check(ag_ui_popup_bind(h, content->rows, content->row_count, content->selected,
+                                   content->generation, header.c_str(), actions.data(),
+                                   content->action_count),
+                  L"Popup content binding failed");
+            p->secondary_text = std::move(secondary);
+            p->destination_text = std::move(destination);
+            SetWindowTextW(p->header_secondary, p->secondary_text.c_str());
+            SetWindowTextW(p->destination, p->destination_text.c_str());
+            for (uint32_t i = 0; i < content->action_count; ++i)
+            {
+                ag_ui_presentation style{};
+                check(ag_ui_presentation_defaults(roles[i], &style), L"Popup action defaults failed");
+                style.surface = AG_UI_SURFACE_MENU_FOOTER;
+                style.insets = {6, 3, 6, 3};
+                check(ag_ui_presentation_set(p->buttons[i], &p->presentation->profile, &style),
+                      L"Popup action appearance failed");
+                auto o = object(p->buttons[i]);
+                o->presentation->icon = icons[i];
+                o->presentation->icon_layout = layouts[i];
+                check(ag_control_enabled(p->buttons[i], enabled[i]), L"Popup action enable failed");
+                ui_invalidate(o);
             }
             p->position();
         });
@@ -686,8 +949,17 @@ ag_result ag_ui_popup_edit(ag_handle h, const wchar_t *text, uint32_t visible, a
                 d.kind = AG_EDIT;
                 d.bounds = {0, 0, 1, 1};
                 d.text = L"";
-                check(ag_control_create(p->context, p->hwnd, &d, nullptr, nullptr, &p->editor),
-                      L"Popup editor failed");
+                if (p->presentation)
+                {
+                    ag_ui_presentation style{};
+                    check(ag_ui_presentation_defaults(AG_UI_AP_FIELD, &style), L"Popup edit defaults failed");
+                    check(ag_ui_control_create(p->context, p->hwnd, &d, &p->presentation->profile, &style,
+                                               nullptr, nullptr, &p->editor),
+                          L"Popup editor failed");
+                }
+                else
+                    check(ag_control_create(p->context, p->hwnd, &d, nullptr, nullptr, &p->editor),
+                          L"Popup editor failed");
             }
             check(ag_control_text_set(p->editor, text), L"Popup editor text failed");
             p->editing = visible != 0;
@@ -766,6 +1038,41 @@ struct Swatch final : Object
     static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) noexcept
     {
         auto p = reinterpret_cast<Swatch *>(data);
+        if (p->presentation)
+        {
+            try
+            {
+                if (m == WM_MOUSEMOVE && !p->presentation->hot)
+                {
+                    p->presentation->hot = true;
+                    TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
+                    TrackMouseEvent(&t);
+                    ui_invalidate(p);
+                }
+                if (m == WM_MOUSELEAVE)
+                {
+                    p->presentation->hot = false;
+                    ui_invalidate(p);
+                }
+                if (m == WM_SETFOCUS || m == WM_KILLFOCUS || m == WM_ENABLE)
+                    ui_invalidate(p);
+                if (m == WM_PRINTCLIENT)
+                {
+                    DRAWITEMSTRUCT item{};
+                    item.hwndItem = h;
+                    item.hDC = reinterpret_cast<HDC>(w);
+                    GetClientRect(h, &item.rcItem);
+                    item.itemState =
+                        (GetFocus() == h ? ODS_FOCUS : 0) | (!IsWindowEnabled(h) ? ODS_DISABLED : 0);
+                    p->draw_appearance(item);
+                    return 0;
+                }
+            }
+            catch (...)
+            {
+                error = L"Swatch appearance failed";
+            }
+        }
         if (m == WM_APP + 0x3b1)
         {
             if (uint64_t(w) == p->settlement && p->popup && p->popup->open)
@@ -779,8 +1086,95 @@ struct Swatch final : Object
         }
         return DefSubclassProc(h, m, w, l);
     }
+    void appearance_changed() override
+    {
+        auto &n = *presentation;
+        n.owner = this;
+        n.style.role = AG_UI_AP_SWATCH;
+        n.caption.resize(size_t(GetWindowTextLengthW(hwnd)) + 1);
+        n.caption.resize(GetWindowTextW(hwnd, n.caption.data(), int(n.caption.size())));
+        SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, n.style.font_role).font), TRUE);
+        auto style = n.style;
+        style.role = AG_UI_AP_LIST;
+        style.surface = AG_UI_SURFACE_WHITE;
+        style.disclosure = AG_UI_DISCLOSURE_NONE;
+        style.expanded = 0;
+        style.segment = AG_UI_SEGMENT_NONE;
+        style.flags = AG_UI_AP_ELLIPSIS;
+        popup->presentation = ui_copy_presentation(&n.profile, &style);
+        popup->appearance_changed();
+        popup->row_height = 60;
+        popup->list->row_height = 60;
+        float column = 46;
+        for (const auto &row : popup->list->rows)
+            column =
+                std::max(column, ui_text_width(popup->list.get(), row.primary, AG_UI_FONT_SECONDARY) + 16);
+        popup->palette_column_width = column;
+        popup->width = column * float(popup->list->rows.size()) + 8;
+        popup->list->appearance_changed();
+        Object::appearance_changed();
+    }
+    void appearance_metrics(const wchar_t *text, float width, ag_ui_metrics &m) override
+    {
+        ui_metrics_base(this, text, width, m);
+        m.minimum.x = 36;
+        m.minimum.y = std::max(36.f, m.minimum.y);
+        if (!disclosure)
+        {
+            m.preferred.x -= m.disclosure_reserve;
+            m.content.right += m.disclosure_reserve;
+            m.disclosure_reserve = 0;
+        }
+        m.preferred.x += 26 + presentation->profile.icon_gap;
+        m.preferred.y = std::max(36.f, m.preferred.y);
+        m.icon_reserve = 26 + presentation->profile.icon_gap;
+        m.content.left += m.icon_reserve;
+    }
+    void draw_appearance(const DRAWITEMSTRUCT &item)
+    {
+        auto &n = *presentation;
+        auto &a = n.profile;
+        const float s = dpi(hwnd) / 96.f;
+        const bool focus = (item.itemState & ODS_FOCUS) != 0;
+        auto paint = ui_paint(this, false, n.hot || bool(SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED),
+                              !IsWindowEnabled(hwnd));
+        UiPaintSession draw(this, item.hDC, item.rcItem);
+        draw.box(item.rcItem, paint, focus, false);
+        const LONG width = item.rcItem.right - item.rcItem.left,
+                   cy = (item.rcItem.top + item.rcItem.bottom) / 2, radius = LONG(std::lround(13 * s));
+        const bool compact = width < LONG(64 * s);
+        LONG cx = item.rcItem.left + LONG(std::lround(n.style.insets.left * s)) + radius;
+        if (compact)
+            cx = item.rcItem.left + radius + LONG(s);
+        ag_color fill{float(srgb >> 16 & 255) / 255, float(srgb >> 8 & 255) / 255, float(srgb & 255) / 255,
+                      1};
+        const auto contrast =
+            ((srgb >> 16 & 255) * 299 + (srgb >> 8 & 255) * 587 + (srgb & 255) * 114) > 128000
+                ? ag_color{0, 0, 0, 1}
+                : ag_color{1, 1, 1, 1};
+        draw.circle({cx - radius, cy - radius, cx + radius, cy + radius}, fill, contrast, 1);
+        RECT content{cx + radius + LONG(a.icon_gap * s), item.rcItem.top,
+                     item.rcItem.right - LONG(n.style.insets.right * s), item.rcItem.bottom};
+        if (disclosure)
+        {
+            const LONG arrow = compact ? LONG(6 * s) : LONG(a.disclosure_width * s);
+            RECT r{compact ? item.rcItem.right - arrow - LONG(s) : content.right - arrow, content.top,
+                   compact ? item.rcItem.right - LONG(s) : content.right, content.bottom};
+            draw.mark(r, paint.text, false);
+            content.right = r.left - LONG(a.icon_gap * s);
+        }
+        draw.finish();
+        if (!compact)
+            ui_text(this, item.hDC, content, n.caption, n.style.font_role, paint.text, AG_UI_ALIGN_LEFT,
+                    false, true);
+    }
     void draw(const DRAWITEMSTRUCT &item)
     {
+        if (presentation)
+        {
+            draw_appearance(item);
+            return;
+        }
         auto dc = item.hDC;
         const int saved = SaveDC(dc);
         auto bg = context->theme.background;
@@ -943,6 +1337,8 @@ ag_result ag_ui_swatch_bind(ag_handle h, uint32_t srgb, const wchar_t *name, con
             p->disclosure = disclosure != 0;
             p->accepted = false;
             SetWindowTextW(p->hwnd, name);
+            if (p->presentation)
+                p->appearance_changed();
             InvalidateRect(p->hwnd, nullptr, TRUE);
         });
 }

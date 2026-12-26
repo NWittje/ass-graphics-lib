@@ -34,14 +34,16 @@ void save_bitmap(Context *c, const wchar_t *file, IWICBitmapSource *bitmap, floa
     {
         check(c->wic->CreateFormatConverter(&converter), L"Readback converter failed");
         check(converter->Initialize(bitmap, output, WICBitmapDitherTypeNone, nullptr, 0,
-                                    WICBitmapPaletteTypeCustom), L"Readback conversion failed");
+                                    WICBitmapPaletteTypeCustom),
+              L"Readback conversion failed");
     }
     check(frame->WriteSource(converter ? static_cast<IWICBitmapSource *>(converter.Get()) : bitmap, nullptr),
           L"Readback encode failed");
     check(frame->Commit(), L"Readback frame commit failed");
     check(encoder->Commit(), L"Readback commit failed");
 }
-void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, uint32_t pn, uint32_t path_count)
+void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, uint32_t pn,
+                       uint32_t path_count)
 {
     require(n <= 65536 && pn <= 1048576 && (!n || cmds) && (!pn || points),
             L"Invalid or oversized drawing snapshot");
@@ -56,8 +58,8 @@ void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, 
                     finite(c.font_size) && c.font_size >= 0 && finite(c.color.r) && finite(c.color.g) &&
                     finite(c.color.b) && finite(c.color.a),
                 L"Invalid drawing command");
-        require(c.kind == AG_PATH ? (c.first_point < path_count && c.point_count == 0) :
-                    (c.first_point <= pn && c.point_count <= pn - c.first_point),
+        require(c.kind == AG_PATH ? (c.first_point < path_count && c.point_count == 0)
+                                  : (c.first_point <= pn && c.point_count <= pn - c.first_point),
                 L"Drawing point range exceeds snapshot");
         if (c.kind == AG_TEXT || c.kind == AG_IMAGE || c.kind == AG_SEGMENTS)
             require(wmemchr(c.text, 0, 256), L"Unterminated drawing string");
@@ -151,8 +153,10 @@ void Painter::draw(ID2D1RenderTarget *target, const Snapshot &s)
         case AG_PATH:
         {
             auto &p = s.retained_paths[c.first_point];
-            if (p.fill) target->FillGeometry(p.geometry.Get(), brush.Get());
-            else target->DrawGeometry(p.geometry.Get(), brush.Get(), width, p.style.Get());
+            if (p.fill)
+                target->FillGeometry(p.geometry.Get(), brush.Get());
+            else
+                target->DrawGeometry(p.geometry.Get(), brush.Get(), width, p.style.Get());
             break;
         }
         case AG_LINE:
@@ -200,7 +204,8 @@ void Painter::draw(ID2D1RenderTarget *target, const Snapshot &s)
             break;
         case AG_TRANSFORM:
             target->SetTransform(D2D1::Matrix3x2F(c.matrix[0], c.matrix[1], c.matrix[2], c.matrix[3],
-                                                  c.matrix[4], c.matrix[5]) * root);
+                                                  c.matrix[4], c.matrix[5]) *
+                                 root);
             break;
         case AG_IMAGE:
             target->DrawBitmap(images.at(c.text).value.Get(), r, std::clamp(c.color.a, 0.f, 1.f));
@@ -279,70 +284,103 @@ void Surface::emit_pointer(uint32_t message_kind, ag_point position) noexcept
     // Registration is stable during dispatch. A nested hide/capture loss queues
     // cancellation until PRESS returns, so callers never receive nested decisions.
     ++pointer_dispatch_depth;
-    try { if (pointer_callback) pointer_callback(pointer_user, message_kind, position); }
-    catch (...) { last_result=E_FAIL; pointer_cancel_pending=pointer_cancel_pending || pointer_pressed; }
+    try
+    {
+        if (pointer_callback)
+            pointer_callback(pointer_user, message_kind, position);
+    }
+    catch (...)
+    {
+        last_result = E_FAIL;
+        pointer_cancel_pending = pointer_cancel_pending || pointer_pressed;
+    }
     --pointer_dispatch_depth;
     if (!pointer_dispatch_depth && pointer_cancel_pending)
     {
-        pointer_cancel_pending=false;
-        if (pointer_pressed) cancel_pointer();
-        else emit_pointer(AG_CANVAS_CANCEL, pointer_last);
+        pointer_cancel_pending = false;
+        if (pointer_pressed)
+            cancel_pointer();
+        else
+            emit_pointer(AG_CANVAS_CANCEL, pointer_last);
     }
 }
 void Surface::cancel_pointer() noexcept
 {
-    if (!pointer_pressed) return;
-    pointer_pressed=false; // Clear before ReleaseCapture reenters our window proc.
+    if (!pointer_pressed)
+        return;
+    pointer_pressed = false; // Clear before ReleaseCapture reenters our window proc.
     detach_pointer_ancestors();
-    if (GetCapture()==hwnd) ReleaseCapture();
-    if (pointer_dispatch_depth) pointer_cancel_pending=true;
-    else emit_pointer(AG_CANVAS_CANCEL,pointer_last);
+    if (GetCapture() == hwnd)
+        ReleaseCapture();
+    if (pointer_dispatch_depth)
+        pointer_cancel_pending = true;
+    else
+        emit_pointer(AG_CANVAS_CANCEL, pointer_last);
 }
 void Surface::dispose_pointer() noexcept
 {
-    pointer_disposing=true;
+    pointer_disposing = true;
     cancel_pointer();
     detach_pointer_ancestors();
-    pointer_callback=nullptr;pointer_user=nullptr;
+    pointer_callback = nullptr;
+    pointer_user = nullptr;
 }
-LRESULT CALLBACK Surface::ancestor_pointer_proc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data) noexcept
+LRESULT CALLBACK Surface::ancestor_pointer_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id,
+                                                DWORD_PTR data) noexcept
 {
-    auto p=reinterpret_cast<Surface*>(data);
-    if ((m==WM_SHOWWINDOW && !w) || (m==WM_ENABLE && !w) || m==WM_CANCELMODE ||
-        (m==WM_ACTIVATE && LOWORD(w)==WA_INACTIVE) || m==WM_NCDESTROY ||
-        (m==WM_WINDOWPOSCHANGING && (reinterpret_cast<WINDOWPOS*>(l)->flags&SWP_HIDEWINDOW)))
+    auto p = reinterpret_cast<Surface *>(data);
+    if ((m == WM_SHOWWINDOW && !w) || (m == WM_ENABLE && !w) || m == WM_CANCELMODE ||
+        (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) || m == WM_NCDESTROY ||
+        (m == WM_WINDOWPOSCHANGING && (reinterpret_cast<WINDOWPOS *>(l)->flags & SWP_HIDEWINDOW)))
         p->cancel_pointer();
-    if (m==WM_NCDESTROY) RemoveWindowSubclass(h,ancestor_pointer_proc,id);
-    return DefSubclassProc(h,m,w,l);
+    if (m == WM_NCDESTROY)
+        RemoveWindowSubclass(h, ancestor_pointer_proc, id);
+    return DefSubclassProc(h, m, w, l);
 }
 void Surface::begin_pointer(ag_point position)
 {
-    if (callback_active() || pointer_pressed) return;
-    pointer_busy=true;
+    if (callback_active() || pointer_pressed)
+        return;
+    pointer_busy = true;
     try
     {
         // Observe the actual current chain for this gesture, including foreign
         // caller-owned parents. No global hooks, polling or permanent subclasses.
-        for (HWND ancestor=GetParent(hwnd);ancestor;ancestor=GetParent(ancestor))
+        for (HWND ancestor = GetParent(hwnd); ancestor; ancestor = GetParent(ancestor))
         {
-            if (!IsWindowEnabled(ancestor)) { pointer_busy=false;return; }
+            if (!IsWindowEnabled(ancestor))
+            {
+                pointer_busy = false;
+                return;
+            }
         }
-        for (HWND ancestor=GetParent(hwnd);ancestor;ancestor=GetParent(ancestor))
+        for (HWND ancestor = GetParent(hwnd); ancestor; ancestor = GetParent(ancestor))
         {
             pointer_ancestors.push_back(ancestor);
-            wincheck(SetWindowSubclass(ancestor,ancestor_pointer_proc,reinterpret_cast<UINT_PTR>(this),
-                                      reinterpret_cast<DWORD_PTR>(this)),L"Cannot observe canvas ancestors");
+            wincheck(SetWindowSubclass(ancestor, ancestor_pointer_proc, reinterpret_cast<UINT_PTR>(this),
+                                       reinterpret_cast<DWORD_PTR>(this)),
+                     L"Cannot observe canvas ancestors");
         }
         SetCapture(hwnd); // Return value is the previous owner, not success.
-        if (GetCapture()!=hwnd || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd))
+        if (GetCapture() != hwnd || !IsWindowVisible(hwnd) || !IsWindowEnabled(hwnd))
         {
-            if (hwnd && GetCapture()==hwnd) ReleaseCapture();
-            detach_pointer_ancestors();pointer_busy=false;return;
+            if (hwnd && GetCapture() == hwnd)
+                ReleaseCapture();
+            detach_pointer_ancestors();
+            pointer_busy = false;
+            return;
         }
-        pointer_last=position;pointer_pressed=true;pointer_busy=false;
-        emit_pointer(AG_CANVAS_PRESS,position);
+        pointer_last = position;
+        pointer_pressed = true;
+        pointer_busy = false;
+        emit_pointer(AG_CANVAS_PRESS, position);
     }
-    catch (...) { detach_pointer_ancestors();pointer_busy=false;throw; }
+    catch (...)
+    {
+        detach_pointer_ancestors();
+        pointer_busy = false;
+        throw;
+    }
 }
 bool Surface::recovery_visible() const noexcept
 {
@@ -352,17 +390,21 @@ bool Surface::recovery_visible() const noexcept
 }
 void Surface::stop_recovery() noexcept
 {
-    if (recovery_timer && hwnd) KillTimer(hwnd, recovery_timer_id);
+    if (recovery_timer && hwnd)
+        KillTimer(hwnd, recovery_timer_id);
     recovery_timer = false;
 }
 void Surface::record_paint(HRESULT result) noexcept
 {
     last_result = result;
-    if(FAILED(result))interaction_cancel(7);
+    if (FAILED(result))
+        interaction_cancel(7);
     interaction_notify();
     if (SUCCEEDED(result))
     {
-        stop_recovery(); recovery_pending = false; recovery_attempt = 0;
+        stop_recovery();
+        recovery_pending = false;
+        recovery_attempt = 0;
     }
     else if (kind != Kind::Display && recoverable(result))
     {
@@ -371,7 +413,8 @@ void Surface::record_paint(HRESULT result) noexcept
         if (recovery_visible())
         {
             constexpr UINT delays[]{100, 250, 500, 1000};
-            recovery_timer = SetTimer(hwnd, recovery_timer_id, delays[std::min(recovery_attempt, 3u)], nullptr) != 0;
+            recovery_timer =
+                SetTimer(hwnd, recovery_timer_id, delays[std::min(recovery_attempt, 3u)], nullptr) != 0;
             recovery_attempt = std::min(recovery_attempt + 1, 3u);
         }
     }
@@ -388,40 +431,63 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
     if (!p)
         return DefWindowProcW(h, m, w, l);
     LRESULT interactionResult{};
-    if(p->interaction_message(m,w,l,interactionResult))return interactionResult;
-    if(p->pointer_callback){
-        POINT position{};RECT client{};bool inside=false;ag_point local{};
-        if (m==WM_LBUTTONDOWN || m==WM_LBUTTONUP || m==WM_MOUSEMOVE) {
-            position={GET_X_LPARAM(l),GET_Y_LPARAM(l)};GetClientRect(h,&client);
-            inside=PtInRect(&client,position)!=FALSE;
-            local=canvas_local_point(position.x,position.y,dpi(h));
+    if (p->interaction_message(m, w, l, interactionResult))
+        return interactionResult;
+    if (p->pointer_callback)
+    {
+        POINT position{};
+        RECT client{};
+        bool inside = false;
+        ag_point local{};
+        if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_MOUSEMOVE)
+        {
+            position = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            GetClientRect(h, &client);
+            inside = PtInRect(&client, position) != FALSE;
+            local = canvas_local_point(position.x, position.y, dpi(h));
         }
-        if(m==WM_LBUTTONDOWN && inside && IsWindowEnabled(h) && IsWindowVisible(h)){
-            p->record_nonpaint(api([&]{p->begin_pointer(local);}));return 0;
+        if (m == WM_LBUTTONDOWN && inside && IsWindowEnabled(h) && IsWindowVisible(h))
+        {
+            p->record_nonpaint(api([&] { p->begin_pointer(local); }));
+            return 0;
         }
-        if(m==WM_LBUTTONUP && p->pointer_pressed){
-            p->pointer_last=local;
-            if (!inside || GetCapture()!=h || !IsWindowVisible(h) || !IsWindowEnabled(h)) p->cancel_pointer();
-            else {
-                p->pointer_pressed=false;p->detach_pointer_ancestors();
-                if(GetCapture()==h)ReleaseCapture();p->emit_pointer(AG_CANVAS_RELEASE,local);
+        if (m == WM_LBUTTONUP && p->pointer_pressed)
+        {
+            p->pointer_last = local;
+            if (!inside || GetCapture() != h || !IsWindowVisible(h) || !IsWindowEnabled(h))
+                p->cancel_pointer();
+            else
+            {
+                p->pointer_pressed = false;
+                p->detach_pointer_ancestors();
+                if (GetCapture() == h)
+                    ReleaseCapture();
+                p->emit_pointer(AG_CANVAS_RELEASE, local);
             }
             return 0;
         }
-        if (m==WM_MOUSEMOVE && p->pointer_pressed) {p->pointer_last=local;if(!inside)p->cancel_pointer();}
-        if(m==WM_CAPTURECHANGED || m==WM_CANCELMODE || m==WM_KILLFOCUS || m==WM_MOUSELEAVE ||
-           (m==WM_ENABLE && !w) || (m==WM_SHOWWINDOW && !w) ||
-           (m==WM_WINDOWPOSCHANGED && p->pointer_pressed))p->cancel_pointer();
+        if (m == WM_MOUSEMOVE && p->pointer_pressed)
+        {
+            p->pointer_last = local;
+            if (!inside)
+                p->cancel_pointer();
+        }
+        if (m == WM_CAPTURECHANGED || m == WM_CANCELMODE || m == WM_KILLFOCUS || m == WM_MOUSELEAVE ||
+            (m == WM_ENABLE && !w) || (m == WM_SHOWWINDOW && !w) ||
+            (m == WM_WINDOWPOSCHANGED && p->pointer_pressed))
+            p->cancel_pointer();
     }
     if (m == WM_NCDESTROY)
     {
         p->stop_recovery();
-        p->cancel_pointer();p->detach_pointer_ancestors();
-        SetWindowLongPtrW(h,GWLP_USERDATA,0);
+        p->cancel_pointer();
+        p->detach_pointer_ancestors();
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         p->hwnd = nullptr;
         return DefWindowProcW(h, m, w, l);
     }
-    if (m == WM_CONTEXTMENU && context_request(p,l))return 0;
+    if (m == WM_CONTEXTMENU && context_request(p, l))
+        return 0;
     if (m == WM_ERASEBKGND)
         return 1;
     if (m == submit_message)
@@ -435,15 +501,19 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
         if (w == recovery_timer_id && p->kind != Kind::Display)
         {
             p->stop_recovery();
-            if (p->recovery_pending && p->recovery_visible()) InvalidateRect(h, nullptr, FALSE);
+            if (p->recovery_pending && p->recovery_visible())
+                InvalidateRect(h, nullptr, FALSE);
         }
-        else p->record_nonpaint(api([&]{p->timer(UINT_PTR(w));}));
+        else
+            p->record_nonpaint(api([&] { p->timer(UINT_PTR(w)); }));
         return 0;
     }
     if ((m == WM_SHOWWINDOW || m == WM_WINDOWPOSCHANGED) && p->recovery_pending)
     {
-        if (!p->recovery_visible()) p->stop_recovery();
-        else if (!p->recovery_timer) InvalidateRect(h, nullptr, FALSE);
+        if (!p->recovery_visible())
+            p->stop_recovery();
+        else if (!p->recovery_timer)
+            InvalidateRect(h, nullptr, FALSE);
     }
     if (m == WM_SIZE)
     {
@@ -453,7 +523,8 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
             p->reset();
             p->record_paint(result);
         }
-        else p->record_nonpaint(result);
+        else
+            p->record_nonpaint(result);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
@@ -467,7 +538,12 @@ LRESULT CALLBACK Surface::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
             return 0;
         }
         LARGE_INTEGER start{}, end{}, frequency{};
-        static const LARGE_INTEGER cached_frequency = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f; }();
+        static const LARGE_INTEGER cached_frequency = []
+        {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            return f;
+        }();
         frequency = cached_frequency;
         QueryPerformanceCounter(&start);
         auto allocations_before = cpp_allocations;
@@ -488,9 +564,14 @@ struct Canvas final : Surface
     bool immediate{};
     ComPtr<ID2D1HwndRenderTarget> target;
     Painter painter;
-    uint64_t current_sequence{}, rendered_sequence{}, target_generation{1}, rendered_generation{}, successful_frames{};
+    uint64_t current_sequence{}, rendered_sequence{}, target_generation{1}, rendered_generation{},
+        successful_frames{};
     Canvas(Context *c) : Surface(Kind::Canvas, c), painter(c) {}
-    ~Canvas() override { interaction_dispose(); dispose_pointer(); }
+    ~Canvas() override
+    {
+        interaction_dispose();
+        dispose_pointer();
+    }
     void adopt()
     {
         std::lock_guard lock(mutex);
@@ -498,7 +579,7 @@ struct Canvas final : Surface
         if (updated)
         {
             std::swap(current, pending);
-            current_sequence=metrics.submissions;
+            current_sequence = metrics.submissions;
             updated = false;
             dirty = true;
         }
@@ -507,7 +588,7 @@ struct Canvas final : Surface
     {
         try
         {
-            rendered_generation=0; // An attempted/failed draw cannot retain readiness.
+            rendered_generation = 0; // An attempted/failed draw cannot retain readiness.
             adopt();
             if (!target)
             {
@@ -533,18 +614,22 @@ struct Canvas final : Surface
             painter.draw(target.Get(), current);
             HRESULT hr = target->EndDraw();
             check(hr, L"2D drawing failed");
-            rendered_sequence=current_sequence;rendered_generation=target_generation;++successful_frames;
+            rendered_sequence = current_sequence;
+            rendered_generation = target_generation;
+            ++successful_frames;
         }
         catch (const Failure &e)
         {
             // Target/resource creation can report loss before EndDraw is reached.
-            if (Surface::recoverable(e.hr)) reset();
+            if (Surface::recoverable(e.hr))
+                reset();
             throw;
         }
     }
     void resize() override
     {
-        ++target_generation;rendered_generation=0;
+        ++target_generation;
+        rendered_generation = 0;
         interaction_cancel(7);
         interaction_notify();
         if (target)
@@ -558,7 +643,8 @@ struct Canvas final : Surface
     }
     void reset() override
     {
-        ++target_generation;rendered_generation=0;
+        ++target_generation;
+        rendered_generation = 0;
         interaction_cancel(7);
         interaction_notify();
         painter.reset();
@@ -569,74 +655,131 @@ struct Canvas final : Surface
 };
 } // namespace ag
 using namespace ag;
-namespace {
-struct Path final : Object {
+namespace
+{
+struct Path final : Object
+{
     ComPtr<ID2D1PathGeometry> geometry;
-    std::array<ComPtr<ID2D1StrokeStyle>,9> styles;
-    explicit Path(Context *c) : Object(Kind::Path,c) {}
+    std::array<ComPtr<ID2D1StrokeStyle>, 9> styles;
+    explicit Path(Context *c) : Object(Kind::Path, c) {}
 };
+} // namespace
+namespace ag
+{
+ComPtr<ID2D1PathGeometry> ui_path_geometry(ag_handle h, Context *c)
+{
+    auto p = get<Path>(h, Kind::Path);
+    p->ui();
+    require(p->context == c, L"Icon path Context differs");
+    return p->geometry;
 }
+} // namespace ag
 ag_result ag_path_create(ag_handle h, const ag_path_command *commands, uint32_t count, ag_handle *out)
 {
-    return api([&] {
-        output(out); auto ctx=get<Context>(h,Kind::Context); ctx->ui();
-        require(commands && count && count<=65536,L"Invalid path command count");
-        auto p=std::make_unique<Path>(ctx);
-        check(ctx->d2d->CreatePathGeometry(&p->geometry),L"Cached path creation failed");
-        ComPtr<ID2D1GeometrySink> sink; check(p->geometry->Open(&sink),L"Cached path sink failed");
-        sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE); bool open=false;
-        for(uint32_t i=0;i<count;++i) {
-            const auto &c=commands[i];
-            require(c.kind>=AG_PATH_MOVE && c.kind<=AG_PATH_CLOSE,L"Invalid path verb");
-            for(auto q:{c.p1,c.p2,c.p3}) require(finite(q.x)&&finite(q.y),L"Nonfinite path coordinate");
-            if(c.kind==AG_PATH_MOVE) {
-                if(open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                sink->BeginFigure({c.p1.x,c.p1.y},D2D1_FIGURE_BEGIN_FILLED); open=true;
-            } else {
-                require(open,L"Path command before move or after close");
-                if(c.kind==AG_PATH_LINE) sink->AddLine({c.p1.x,c.p1.y});
-                if(c.kind==AG_PATH_QUADRATIC) sink->AddQuadraticBezier({{c.p1.x,c.p1.y},{c.p2.x,c.p2.y}});
-                if(c.kind==AG_PATH_CUBIC) sink->AddBezier({{c.p1.x,c.p1.y},{c.p2.x,c.p2.y},{c.p3.x,c.p3.y}});
-                if(c.kind==AG_PATH_CLOSE) {sink->EndFigure(D2D1_FIGURE_END_CLOSED);open=false;}
+    return api(
+        [&]
+        {
+            output(out);
+            auto ctx = get<Context>(h, Kind::Context);
+            ctx->ui();
+            require(commands && count && count <= 65536, L"Invalid path command count");
+            auto p = std::make_unique<Path>(ctx);
+            check(ctx->d2d->CreatePathGeometry(&p->geometry), L"Cached path creation failed");
+            ComPtr<ID2D1GeometrySink> sink;
+            check(p->geometry->Open(&sink), L"Cached path sink failed");
+            sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            bool open = false;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const auto &c = commands[i];
+                require(c.kind >= AG_PATH_MOVE && c.kind <= AG_PATH_CLOSE, L"Invalid path verb");
+                for (auto q : {c.p1, c.p2, c.p3})
+                    require(finite(q.x) && finite(q.y), L"Nonfinite path coordinate");
+                if (c.kind == AG_PATH_MOVE)
+                {
+                    if (open)
+                        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->BeginFigure({c.p1.x, c.p1.y}, D2D1_FIGURE_BEGIN_FILLED);
+                    open = true;
+                }
+                else
+                {
+                    require(open, L"Path command before move or after close");
+                    if (c.kind == AG_PATH_LINE)
+                        sink->AddLine({c.p1.x, c.p1.y});
+                    if (c.kind == AG_PATH_QUADRATIC)
+                        sink->AddQuadraticBezier({{c.p1.x, c.p1.y}, {c.p2.x, c.p2.y}});
+                    if (c.kind == AG_PATH_CUBIC)
+                        sink->AddBezier({{c.p1.x, c.p1.y}, {c.p2.x, c.p2.y}, {c.p3.x, c.p3.y}});
+                    if (c.kind == AG_PATH_CLOSE)
+                    {
+                        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                }
             }
-        }
-        if(open) sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        check(sink->Close(),L"Cached path completion failed"); *out=p.release();
-    });
+            if (open)
+                sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            check(sink->Close(), L"Cached path completion failed");
+            *out = p.release();
+        });
 }
-namespace ag {
-Snapshot copy_snapshot(Context *ctx,const ag_draw *cmds,uint32_t n,const ag_point *points,uint32_t pn,const ag_path_draw *paths,uint32_t path_count) {
-        require(path_count<=65536 && (!path_count||paths),L"Invalid path draw count");
-        validate_snapshot(cmds,n,points,pn,path_count);
-        Snapshot next;
-        if(n)next.commands.assign(cmds,cmds+n);
-        if(pn)next.points.assign(points,points+pn);
-        next.retained_paths.reserve(path_count);
-        for(uint32_t i=0;i<path_count;++i) {
-            auto &d=paths[i]; auto path=get<Path>(d.path,Kind::Path);path->ui();
-            require(path->context==ctx && d.fill<=1 && d.cap<=2 && d.join<=2,L"Invalid path draw style/context");
-            Snapshot::PathDraw retained;retained.geometry=path->geometry;retained.fill=d.fill!=0;
-            if(!retained.fill) {
-                auto cap=d.cap==AG_CAP_ROUND?D2D1_CAP_STYLE_ROUND:d.cap==AG_CAP_SQUARE?D2D1_CAP_STYLE_SQUARE:D2D1_CAP_STYLE_FLAT;
-                auto join=d.join==AG_JOIN_ROUND?D2D1_LINE_JOIN_ROUND:d.join==AG_JOIN_BEVEL?D2D1_LINE_JOIN_BEVEL:D2D1_LINE_JOIN_MITER;
-                auto props=D2D1::StrokeStyleProperties(cap,cap,cap,join,10);
-                auto &cached=path->styles[d.cap*3+d.join];
-                if(!cached)check(ctx->d2d->CreateStrokeStyle(props,nullptr,0,&cached),L"Path stroke style failed");
-                retained.style=cached;
-            }
-            next.retained_paths.push_back(std::move(retained));
-        }
-return next;
-}
-}
-ag_result ag_canvas_submit_paths(ag_handle h,const ag_draw *cmds,uint32_t n,const ag_point *points,
-                                uint32_t pn,const ag_path_draw *paths,uint32_t path_count)
+namespace ag
 {
-    return api([&] {
-        auto p=get<Canvas>(h,Kind::Canvas);p->ui();
-        auto next=copy_snapshot(p->context,cmds,n,points,pn,paths,path_count);
-        std::lock_guard lock(p->mutex);p->pending=std::move(next);p->updated=true;p->schedule_locked();
-    });
+Snapshot copy_snapshot(Context *ctx, const ag_draw *cmds, uint32_t n, const ag_point *points, uint32_t pn,
+                       const ag_path_draw *paths, uint32_t path_count)
+{
+    require(path_count <= 65536 && (!path_count || paths), L"Invalid path draw count");
+    validate_snapshot(cmds, n, points, pn, path_count);
+    Snapshot next;
+    if (n)
+        next.commands.assign(cmds, cmds + n);
+    if (pn)
+        next.points.assign(points, points + pn);
+    next.retained_paths.reserve(path_count);
+    for (uint32_t i = 0; i < path_count; ++i)
+    {
+        auto &d = paths[i];
+        auto path = get<Path>(d.path, Kind::Path);
+        path->ui();
+        require(path->context == ctx && d.fill <= 1 && d.cap <= 2 && d.join <= 2,
+                L"Invalid path draw style/context");
+        Snapshot::PathDraw retained;
+        retained.geometry = path->geometry;
+        retained.fill = d.fill != 0;
+        if (!retained.fill)
+        {
+            auto cap = d.cap == AG_CAP_ROUND    ? D2D1_CAP_STYLE_ROUND
+                       : d.cap == AG_CAP_SQUARE ? D2D1_CAP_STYLE_SQUARE
+                                                : D2D1_CAP_STYLE_FLAT;
+            auto join = d.join == AG_JOIN_ROUND   ? D2D1_LINE_JOIN_ROUND
+                        : d.join == AG_JOIN_BEVEL ? D2D1_LINE_JOIN_BEVEL
+                                                  : D2D1_LINE_JOIN_MITER;
+            auto props = D2D1::StrokeStyleProperties(cap, cap, cap, join, 10);
+            auto &cached = path->styles[d.cap * 3 + d.join];
+            if (!cached)
+                check(ctx->d2d->CreateStrokeStyle(props, nullptr, 0, &cached), L"Path stroke style failed");
+            retained.style = cached;
+        }
+        next.retained_paths.push_back(std::move(retained));
+    }
+    return next;
+}
+} // namespace ag
+ag_result ag_canvas_submit_paths(ag_handle h, const ag_draw *cmds, uint32_t n, const ag_point *points,
+                                 uint32_t pn, const ag_path_draw *paths, uint32_t path_count)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Canvas>(h, Kind::Canvas);
+            p->ui();
+            auto next = copy_snapshot(p->context, cmds, n, points, pn, paths, path_count);
+            std::lock_guard lock(p->mutex);
+            p->pending = std::move(next);
+            p->updated = true;
+            p->schedule_locked();
+        });
 }
 ag_result ag_canvas_present_mode(ag_handle h, uint32_t immediate)
 {
@@ -650,27 +793,54 @@ ag_result ag_canvas_present_mode(ag_handle h, uint32_t immediate)
             {
                 p->immediate = immediate != 0;
                 p->reset();
-                if(p->hwnd)InvalidateRect(p->hwnd, nullptr, FALSE);
+                if (p->hwnd)
+                    InvalidateRect(p->hwnd, nullptr, FALSE);
             }
         });
 }
-ag_result ag_canvas_input(ag_handle h,ag_canvas_pointer_fn callback,void* user)
+ag_result ag_canvas_input(ag_handle h, ag_canvas_pointer_fn callback, void *user)
 {
-    return api([&]{auto p=get<Canvas>(h,Kind::Canvas);p->ui();
-        require(!p->callback_active(),L"Input registration is busy",HRESULT_FROM_WIN32(ERROR_BUSY));
-        require(IsWindow(p->hwnd),L"Canvas window no longer exists");
-        p->interaction_cancel(8);p->interaction_dispose();p->pointer_busy=true;p->cancel_pointer();p->pointer_callback=callback;p->pointer_user=user;p->pointer_busy=false;});
+    return api(
+        [&]
+        {
+            auto p = get<Canvas>(h, Kind::Canvas);
+            p->ui();
+            require(!p->callback_active(), L"Input registration is busy", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(IsWindow(p->hwnd), L"Canvas window no longer exists");
+            p->interaction_cancel(8);
+            p->interaction_dispose();
+            p->pointer_busy = true;
+            p->cancel_pointer();
+            p->pointer_callback = callback;
+            p->pointer_user = user;
+            p->pointer_busy = false;
+        });
 }
-ag_result ag_canvas_state(ag_handle h,ag_canvas_render_state* state)
+ag_result ag_canvas_state(ag_handle h, ag_canvas_render_state *state)
 {
-    return api([&]{auto p=get<Canvas>(h,Kind::Canvas);p->ui();
-        require(state && state->size==sizeof(*state) && state->version==1,L"Invalid canvas render state");
-        require(!p->pointer_disposing,L"Canvas is disposing",HRESULT_FROM_WIN32(ERROR_BUSY));
-        std::lock_guard lock(p->mutex);
-        *state={sizeof(*state),1, uint32_t(IsWindow(p->hwnd) && p->target && p->rendered_generation==p->target_generation &&
-            p->metrics.submissions && p->rendered_sequence==p->metrics.submissions && !p->updated && SUCCEEDED(p->last_result)),
-            uint32_t(p->updated),p->metrics.submissions,p->rendered_sequence,p->target_generation,p->successful_frames,p->last_result,0};
-    });
+    return api(
+        [&]
+        {
+            auto p = get<Canvas>(h, Kind::Canvas);
+            p->ui();
+            require(state && state->size == sizeof(*state) && state->version == 1,
+                    L"Invalid canvas render state");
+            require(!p->pointer_disposing, L"Canvas is disposing", HRESULT_FROM_WIN32(ERROR_BUSY));
+            std::lock_guard lock(p->mutex);
+            *state = {sizeof(*state),
+                      1,
+                      uint32_t(IsWindow(p->hwnd) && p->target &&
+                               p->rendered_generation == p->target_generation && p->metrics.submissions &&
+                               p->rendered_sequence == p->metrics.submissions && !p->updated &&
+                               SUCCEEDED(p->last_result)),
+                      uint32_t(p->updated),
+                      p->metrics.submissions,
+                      p->rendered_sequence,
+                      p->target_generation,
+                      p->successful_frames,
+                      p->last_result,
+                      0};
+        });
 }
 ag_result ag_canvas_create(ag_handle c, void *parent, ag_rect r, ag_handle *out)
 {
@@ -760,14 +930,16 @@ ag_result ag_device_reset(ag_handle h)
         {
             auto o = object(h);
             o->ui();
-            require(o->kind == Kind::Canvas || o->kind == Kind::Chart || o->kind == Kind::Scene || o->kind == Kind::Display,
+            require(o->kind == Kind::Canvas || o->kind == Kind::Chart || o->kind == Kind::Scene ||
+                        o->kind == Kind::Display,
                     L"Not a drawing surface");
             auto p = static_cast<Surface *>(o);
             p->stop_recovery();
             p->recovery_pending = false;
             p->recovery_attempt = 0;
             p->reset();
-            if(p->hwnd)InvalidateRect(p->hwnd, nullptr, FALSE);
+            if (p->hwnd)
+                InvalidateRect(p->hwnd, nullptr, FALSE);
         });
 }
 ag_result ag_surface_metrics(ag_handle h, ag_metrics *m)
@@ -777,7 +949,8 @@ ag_result ag_surface_metrics(ag_handle h, ag_metrics *m)
         {
             auto o = object(h);
             o->ui();
-            require(m && (o->kind == Kind::Canvas || o->kind == Kind::Chart || o->kind == Kind::Scene || o->kind == Kind::Display),
+            require(m && (o->kind == Kind::Canvas || o->kind == Kind::Chart || o->kind == Kind::Scene ||
+                          o->kind == Kind::Display),
                     L"Invalid surface metrics");
             auto p = static_cast<Surface *>(o);
             std::lock_guard lock(p->mutex);

@@ -86,6 +86,8 @@ Context::Context() : Object(Kind::Context, nullptr)
     }
     catch (...)
     {
+        for (auto &[key, f] : ui_fonts)
+            DeleteObject(f.font);
         for (auto f : gdi_fonts)
             if (f)
                 RemoveFontMemResourceEx(f);
@@ -107,12 +109,16 @@ Context::~Context()
         DestroyWindow(reaper);
     for (auto [key, f] : fonts)
         DeleteObject(f);
+    for (auto &[key, f] : ui_fonts)
+        DeleteObject(f.font);
     for (auto f : gdi_fonts)
         if (f)
             RemoveFontMemResourceEx(f);
     collection.Reset();
     if (write && loader)
         write->UnregisterFontFileLoader(loader.Get());
+    control_brush.Reset();
+    control_dc.Reset();
     loader.Reset();
     write.Reset();
     d2d.Reset();
@@ -183,8 +189,10 @@ ag_result ag_destroy(ag_handle h)
                 return;
             auto *p = object(h);
             p->ui();
-            require(!ui_blocks_destroy(p), L"Defer destruction until UI callback returns", HRESULT_FROM_WIN32(ERROR_BUSY));
-            require(!canvas_interaction_blocks_destroy(p), L"Cannot destroy an active canvas callback owner", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!ui_blocks_destroy(p), L"Defer destruction until UI callback returns",
+                    HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!canvas_interaction_blocks_destroy(p), L"Cannot destroy an active canvas callback owner",
+                    HRESULT_FROM_WIN32(ERROR_BUSY));
             require(!p->callback_active(), L"Cannot destroy a source during its callback or input teardown",
                     HRESULT_FROM_WIN32(ERROR_BUSY));
             if (p->kind == Kind::Context)
@@ -203,9 +211,12 @@ ag_result ag_release(ag_handle h)
             auto p = object(h);
             if (p->thread == GetCurrentThreadId() || p->kind == Kind::Settings)
             {
-                require(!ui_blocks_destroy(p), L"Defer release until UI callback returns", HRESULT_FROM_WIN32(ERROR_BUSY));
-                require(!canvas_interaction_blocks_destroy(p), L"Cannot release an active canvas callback owner", HRESULT_FROM_WIN32(ERROR_BUSY));
-                require(!p->callback_active(), L"Cannot release a source during its callback or input teardown",
+                require(!ui_blocks_destroy(p), L"Defer release until UI callback returns",
+                        HRESULT_FROM_WIN32(ERROR_BUSY));
+                require(!canvas_interaction_blocks_destroy(p),
+                        L"Cannot release an active canvas callback owner", HRESULT_FROM_WIN32(ERROR_BUSY));
+                require(!p->callback_active(),
+                        L"Cannot release a source during its callback or input teardown",
                         HRESULT_FROM_WIN32(ERROR_BUSY));
                 if (p->kind == Kind::Context)
                     require(static_cast<Context *>(p)->children == 0, L"Context still has children",
@@ -277,7 +288,22 @@ ag_result ag_theme_set(ag_handle h, const ag_theme *t)
             for (auto [k, f] : c->fonts)
                 DeleteObject(f);
             c->fonts.clear();
+            for (auto &[key, f] : c->ui_fonts)
+                DeleteObject(f.font);
+            c->ui_fonts.clear();
             c->theme = *t;
+            c->requested_font_family = t->font_family;
+            if (_wcsicmp(t->font_family, L"B612") != 0)
+            {
+                ComPtr<IDWriteFontCollection> system;
+                check(static_cast<IDWriteFactory *>(c->write.Get())->GetSystemFontCollection(&system, FALSE),
+                      L"System font collection unavailable");
+                UINT32 index{};
+                BOOL exists{};
+                check(system->FindFamilyName(t->font_family, &index, &exists), L"Font family lookup failed");
+                if (!exists)
+                    wcscpy_s(c->theme.font_family, L"B612");
+            }
         });
 }
 ag_result ag_font_data(ag_handle h, uint32_t b, const void **p, uint32_t *n)
@@ -330,7 +356,8 @@ ag_result ag_bounds_set(ag_handle h, ag_rect r)
             const int scroll = panel_scroll_offset(GetParent(p->hwnd));
             b.top -= scroll;
             b.bottom -= scroll;
-            wincheck(MoveWindow(p->hwnd, b.left, b.top, b.right - b.left, p->native_layout_height(b.bottom - b.top), TRUE),
+            b = p->native_layout_rect(b);
+            wincheck(MoveWindow(p->hwnd, b.left, b.top, b.right - b.left, b.bottom - b.top, TRUE),
                      L"Move window failed");
         });
 }

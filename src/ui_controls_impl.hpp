@@ -73,11 +73,18 @@ void ControlExtension::label()
     {
         wincheck(SetWindowTextW(owner->value_label, text.c_str()), L"Slider label update failed");
         display_cache = std::move(text);
+        if (owner->presentation)
+            owner->presentation->value_text = display_cache;
         label_cached = true;
     }
 }
 void ControlExtension::layout()
 {
+    if (owner->presentation)
+    {
+        owner->appearance_layout();
+        return;
+    }
     RECT r{};
     GetWindowRect(owner->hwnd, &r);
     MapWindowPoints(nullptr, owner->parent, reinterpret_cast<POINT *>(&r), 2);
@@ -292,7 +299,8 @@ LRESULT CALLBACK ControlExtension::grid_proc(HWND h, UINT message, WPARAM w, LPA
         const auto dc = BeginPaint(h, &paint);
         RECT r{};
         GetClientRect(h, &r);
-        const auto color = self->owner->context->theme.muted;
+        const auto color = self->owner->presentation ? self->owner->appearance_colors().border
+                                                     : self->owner->context->theme.muted;
         SetDCBrushColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
         FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         EndPaint(h, &paint);
@@ -368,7 +376,7 @@ void ControlExtension::paint_grid(HDC dc)
     if (!cells)
         return;
     const auto saved = SaveDC(dc);
-    const auto color = owner->context->theme.muted;
+    const auto color = owner->presentation ? owner->appearance_colors().border : owner->context->theme.muted;
     SetDCBrushColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
     const auto thickness = std::max(1, MulDiv(1, dpi(owner->hwnd), 96));
     for (uint32_t i = 0; i <= cells; ++i)
@@ -559,7 +567,7 @@ bool ControlExtension::message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     }
     if (m == WM_MOUSELEAVE)
         hover_end();
-    if (m == WM_SETFONT && role == AG_UI_ROLE_HEADING)
+    if (m == WM_SETFONT && role == AG_UI_ROLE_HEADING && !owner->presentation)
     {
         result = DefSubclassProc(h, m,
                                  reinterpret_cast<WPARAM>(owner->context->font(
@@ -778,7 +786,7 @@ ag_result ag_ui_field_configure(ag_handle h, uint32_t cells, uint32_t flags)
             // above remain literal; OLE drag/drop and auto-link recognition are off.
             ++p->silent_text;
             SetWindowTextW(p->hwnd, L"");
-            auto mode = cells ? TM_RICHTEXT : TM_PLAINTEXT;
+            auto mode = (cells || p->presentation) ? TM_RICHTEXT : TM_PLAINTEXT;
             const auto changed = SendMessageW(p->hwnd, EM_SETTEXTMODE, mode, 0);
             if (changed)
             {
@@ -809,6 +817,8 @@ ag_result ag_ui_field_configure(ag_handle h, uint32_t cells, uint32_t flags)
             --p->silent_text;
             x.format_field();
             x.protect_field();
+            if (p->presentation)
+                p->appearance_changed();
         });
 }
 ag_result ag_ui_control_role_set(ag_handle h, uint32_t role)
@@ -834,7 +844,7 @@ ag_result ag_ui_control_role_set(ag_handle h, uint32_t role)
                 SendMessageW(p->hwnd, EM_SETREADONLY, role == AG_UI_ROLE_READONLY, 0);
                 p->text_color();
             }
-            if (p->type == AG_BUTTON)
+            if (p->type == AG_BUTTON && !p->presentation)
             {
                 auto flags = p->style_flags;
                 check(ag_control_style(p, role >= AG_UI_ROLE_STACK_BUTTON ? flags | AG_STYLE_FLAT : flags),

@@ -1,0 +1,883 @@
+// Native control semantics stay in Control/DefSubclassProc. This opt-in layer
+// owns presentation, literal rich storage and associated non-tab-stop captions.
+namespace ag
+{
+namespace
+{
+struct UiFormatting
+{
+    Control *owner;
+    bool old;
+    ComPtr<ITextDocument> document;
+    explicit UiFormatting(Control *p) : owner(p), old(p->extra().formatting)
+    {
+        p->extra().formatting = true;
+        ++p->silent_text;
+        ComPtr<IRichEditOle> ole;
+        if (SendMessageW(p->hwnd, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())) &&
+            SUCCEEDED(ole.As(&document)))
+            document->Undo(tomSuspend, nullptr);
+    }
+    ~UiFormatting()
+    {
+        if (document)
+            document->Undo(tomResume, nullptr);
+        --owner->silent_text;
+        owner->extra().formatting = old;
+    }
+};
+uint32_t ui_control_role(uint32_t type)
+{
+    switch (type)
+    {
+    case AG_LABEL:
+        return AG_UI_AP_LABEL;
+    case AG_EDIT:
+    case AG_NUMERIC:
+        return AG_UI_AP_FIELD;
+    case AG_PANEL:
+        return AG_UI_AP_PANEL;
+    case AG_SLIDER:
+        return AG_UI_AP_SLIDER;
+    case AG_CHECKBOX:
+        return AG_UI_AP_CHECKBOX;
+    default:
+        return AG_UI_AP_BUTTON;
+    }
+}
+bool ui_control_supported(uint32_t type)
+{
+    return type == AG_LABEL || type == AG_BUTTON || type == AG_EDIT || type == AG_NUMERIC ||
+           type == AG_PANEL || type == AG_SLIDER || type == AG_CHECKBOX;
+}
+} // namespace
+UiPaint Control::appearance_colors() const
+{
+    auto p = ui_paint(const_cast<Control *>(this), bool(style_flags & AG_STYLE_SELECTED),
+                      (presentation->hot || ((type == AG_BUTTON || type == AG_CHECKBOX) &&
+                                             (SendMessageW(hwnd, BM_GETSTATE, 0, 0) & BST_PUSHED))),
+                      !IsWindowEnabled(hwnd));
+    if ((type == AG_EDIT || type == AG_NUMERIC) && extension && extension->role == AG_UI_ROLE_READONLY)
+    {
+        auto &a = presentation->profile;
+        p.background = a.readonly_surface;
+        p.border = a.readonly_border;
+        p.text = a.readonly_text;
+    }
+    else if (extension && extension->role == AG_UI_ROLE_MUTED)
+        p.text = p.secondary;
+    return p;
+}
+RECT Control::native_layout_rect(RECT r) const
+{
+    if (!presentation || type != AG_SLIDER)
+        return Object::native_layout_rect(r);
+    const auto &n = *presentation;
+    const auto d = dpi(parent);
+    const auto stopped = n.style.flags & AG_UI_AP_SLIDER_STOPS;
+    const int inset = stopped ? MulDiv(int(std::lround(n.profile.slider_stop_inset * 64)), d, 96 * 64) : 0;
+    r.left += inset;
+    r.right -= inset;
+    if (n.style.flags & AG_UI_AP_SLIDER_VALUE)
+        r.right -= int(std::lround((n.profile.slider_value_width + n.profile.slider_value_gap) * d / 96.f));
+    if (stopped)
+        r.bottom -= int(std::lround(n.profile.slider_stop_height * d / 96.f));
+    r.right = std::max(r.left + 1, r.right);
+    r.bottom = std::max(r.top + 1, r.bottom);
+    return r;
+}
+LRESULT Control::appearance_literal_set(const wchar_t *input)
+{
+    std::wstring text = input ? input : L"";
+    if (extension && extension->field)
+    {
+        if (!extension->valid(text))
+            return FALSE;
+        if (extension->field_flags & AG_UI_FIELD_UPPERCASE)
+            for (auto &c : text)
+                if (c >= L'a' && c <= L'z')
+                    c -= 32;
+    }
+    struct Stream
+    {
+        const BYTE *bytes;
+        size_t length{}, offset{};
+    };
+    Stream source{reinterpret_cast<const BYTE *>(text.data()), text.size() * sizeof(wchar_t), 0};
+    EDITSTREAM stream{};
+    stream.dwCookie = reinterpret_cast<DWORD_PTR>(&source);
+    stream.pfnCallback = [](DWORD_PTR value, LPBYTE out, LONG count, LONG *copied) -> DWORD
+    {
+        auto &s = *reinterpret_cast<Stream *>(value);
+        auto bytes = std::min(s.length - s.offset, size_t(std::max(0L, count)));
+        memcpy(out, s.bytes + s.offset, bytes);
+        s.offset += bytes;
+        *copied = LONG(bytes);
+        return 0;
+    };
+    {
+        UiFormatting guard(this);
+        presentation->formatting = true;
+        SendMessageW(hwnd, EM_STREAMIN, SF_TEXT | SF_UNICODE, reinterpret_cast<LPARAM>(&stream));
+        presentation->formatting = false;
+    }
+    if (stream.dwError)
+        return FALSE;
+    appearance_text_layout();
+    if (extension && extension->field)
+    {
+        extension->format_field();
+        extension->protect_field();
+    }
+    presentation->caption = read_text();
+    if (!silent_text && (event_flags & AG_CONTROL_NOTIFY_TEXT))
+        event(AG_TEXT_CHANGED, 0);
+    return TRUE;
+}
+void Control::appearance_text_layout()
+{
+    if (!presentation || (type != AG_EDIT && type != AG_NUMERIC) || presentation->formatting ||
+        presentation->composing)
+        return;
+    auto &n = *presentation;
+    n.formatting = true;
+    struct Reset
+    {
+        bool &b;
+        ~Reset()
+        {
+            b = false;
+        }
+    } reset{n.formatting};
+    UiFormatting guard(this);
+    n.caption = read_text();
+    const auto &font = ui_font(this, n.style.font_role);
+    CHARFORMAT2W cf{};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_FACE | CFM_SIZE | CFM_WEIGHT | CFM_COLOR;
+    // WM_SETFONT can replace native default character attributes. Retain the
+    // restricted-field preflight on both existing text and future insertions.
+    if (extension && extension->field)
+    {
+        cf.dwMask |= CFM_PROTECTED;
+        cf.dwEffects |= CFE_PROTECTED;
+        SendMessageW(hwnd, EM_SETEVENTMASK, 0, SendMessageW(hwnd, EM_GETEVENTMASK, 0, 0) | ENM_PROTECTED);
+    }
+    cf.yHeight = LONG(std::lround(font.metrics.size * 15));
+    cf.wWeight = WORD(font.metrics.weight);
+    cf.crTextColor = RGB(BYTE(appearance_colors().text.r * 255), BYTE(appearance_colors().text.g * 255),
+                         BYTE(appearance_colors().text.b * 255));
+    wcsncpy_s(cf.szFaceName, font.metrics.family, _TRUNCATE);
+    SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
+    SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&cf));
+    auto colors = appearance_colors();
+    SendMessageW(hwnd, EM_SETBKGNDCOLOR, FALSE,
+                 RGB(BYTE(colors.background.r * 255), BYTE(colors.background.g * 255),
+                     BYTE(colors.background.b * 255)));
+    if (extension && extension->field && extension->cells)
+    {
+        extra().formatting = false;
+        extension->format_field();
+        extra().formatting = true;
+        return;
+    }
+    const float s = dpi(hwnd) / 96.f;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    RECT format{LONG(std::lround(n.style.insets.left * s)), LONG(std::lround(n.style.insets.top * s)),
+                std::max(LONG(std::lround(n.style.insets.left * s)) + 1,
+                         client.right - LONG(std::lround(n.style.insets.right * s))),
+                std::max(LONG(std::lround(n.style.insets.top * s)) + 1,
+                         client.bottom - LONG(std::lround(n.style.insets.bottom * s)))};
+    SendMessageW(hwnd, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&format));
+    CHARRANGE selection{};
+    POINT saved_scroll{};
+    SendMessageW(hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    SendMessageW(hwnd, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&saved_scroll));
+    CHARRANGE all{0, -1};
+    SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&all));
+    CHARFORMAT2W spacing{};
+    spacing.cbSize = sizeof(spacing);
+    spacing.dwMask = CFM_SPACING;
+    SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&spacing));
+    PARAFORMAT2 para{};
+    para.cbSize = sizeof(para);
+    para.dwMask = PFM_ALIGNMENT | PFM_STARTINDENT | PFM_SPACEBEFORE;
+    auto align = n.style.alignment;
+    if (align == AG_UI_ALIGN_AUTO)
+        align = style_flags & AG_STYLE_ALIGN_RIGHT    ? AG_UI_ALIGN_RIGHT
+                : style_flags & AG_STYLE_ALIGN_CENTER ? AG_UI_ALIGN_CENTER
+                : type == AG_NUMERIC                  ? AG_UI_ALIGN_RIGHT
+                                                      : AG_UI_ALIGN_LEFT;
+    para.wAlignment = align == AG_UI_ALIGN_RIGHT    ? PFA_RIGHT
+                      : align == AG_UI_ALIGN_CENTER ? PFA_CENTER
+                                                    : PFA_LEFT;
+    SendMessageW(hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&para));
+    if (guard.document)
+    {
+        ComPtr<ITextRange> range;
+        check(guard.document->Range(0, 0, &range), L"Edit line metrics unavailable");
+        LONG x{}, top{}, bottom{};
+        const LONG flags = tomStart | tomClientCoord | tomAllowOffClient;
+        if (range->GetPoint(flags | TA_TOP, &x, &top) == S_OK &&
+            range->GetPoint(flags | TA_BOTTOM, &x, &bottom) == S_OK && bottom > top)
+        {
+            auto desired = format.top + std::max(0L, (format.bottom - format.top - (bottom - top)) / 2);
+            para.dwMask = PFM_SPACEBEFORE;
+            para.dySpaceBefore = MulDiv(std::max(0L, desired - top), 1440, dpi(hwnd));
+            SendMessageW(hwnd, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&para));
+        }
+    }
+    if (n.literal_mode && (n.profile.fonts[n.style.font_role].flags & AG_UI_FONT_TABULAR))
+    {
+        GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+        auto count = SendMessageW(hwnd, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0);
+        std::wstring text(size_t(std::max(LRESULT(0), count)) + 1, 0);
+        GETTEXTEX get{DWORD(text.size() * 2), GT_DEFAULT, 1200, nullptr, nullptr};
+        text.resize(size_t(SendMessageW(hwnd, EM_GETTEXTEX, reinterpret_cast<WPARAM>(&get),
+                                        reinterpret_cast<LPARAM>(text.data()))));
+        std::vector<std::pair<LONG, SHORT>> tracks;
+        for (LONG i = 0; i < LONG(text.size()); ++i)
+            if (text[i] >= L'0' && text[i] <= L'9')
+            {
+                POINTL a{}, b{};
+                SendMessageW(hwnd, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&a), i);
+                SendMessageW(hwnd, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&b), i + 1);
+                const auto pixels =
+                    std::max(0L, LONG(std::lround(font.metrics.digit_advance * s)) - (b.x - a.x));
+                tracks.push_back({i, SHORT(std::clamp(MulDiv(pixels, 1440, dpi(hwnd)), 0, 32767))});
+            }
+        for (auto [index, value] : tracks)
+        {
+            CHARRANGE one{index, index + 1};
+            SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&one));
+            spacing.sSpacing = value;
+            SendMessageW(hwnd, EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&spacing));
+        }
+    }
+    SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&selection));
+    SendMessageW(hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&saved_scroll));
+}
+LRESULT CALLBACK Control::appearance_aux_proc(HWND h, UINT message, WPARAM w, LPARAM l, UINT_PTR,
+                                              DWORD_PTR data) noexcept
+{
+    auto n = reinterpret_cast<UiPresentation *>(data);
+    if (message == WM_NCDESTROY)
+    {
+        auto owner = static_cast<Control *>(n->owner);
+        if (owner)
+            unregister_child(owner->parent, h);
+        for (auto &item : n->label_windows)
+            if (item == h)
+                item = nullptr;
+        RemoveWindowSubclass(h, appearance_aux_proc, reinterpret_cast<UINT_PTR>(n));
+    }
+    return DefSubclassProc(h, message, w, l);
+}
+void Control::appearance_layout()
+{
+    if (!presentation || type != AG_SLIDER || !value_label)
+        return;
+    auto &n = *presentation;
+    auto &a = n.profile;
+    const auto d = dpi(hwnd);
+    const float s = d / 96.f;
+    RECT r{};
+    GetWindowRect(hwnd, &r);
+    MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&r), 2);
+    RECT channel{};
+    SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+    const int center = (channel.top + channel.bottom) / 2;
+    const bool visible = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    SetWindowLongPtrW(value_label, GWL_STYLE,
+                      (GetWindowLongPtrW(value_label, GWL_STYLE) & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW);
+    const auto value_width = int(std::lround(a.slider_value_width * s));
+    MoveWindow(value_label, r.right + int(std::lround(a.slider_value_gap * s)), r.top, value_width,
+               r.bottom - r.top, TRUE);
+    SendMessageW(value_label, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_VALUE).font),
+                 TRUE);
+    ShowWindow(value_label, visible && (n.style.flags & AG_UI_AP_SLIDER_VALUE) ? SW_SHOWNA : SW_HIDE);
+    if (extension && extension->compact)
+        n.value_text = extension->display_cache;
+    else
+    {
+        std::wstring value(size_t(GetWindowTextLengthW(value_label)) + 1, 0);
+        value.resize(GetWindowTextW(value_label, value.data(), int(value.size())));
+        n.value_text = std::move(value);
+    }
+    auto dispatcher = static_cast<ParentDispatcher *>(GetPropW(parent, dispatcher_property));
+    for (uint32_t i = 0; i < 5; ++i)
+    {
+        const bool show = (n.style.flags & AG_UI_AP_SLIDER_STOPS) && i < n.label_count;
+        if (show && !n.label_windows[i])
+        {
+            auto h = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_OWNERDRAW, 0, 0, 1, 1, parent, nullptr,
+                                     module(), nullptr);
+            wincheck(h != nullptr, L"Slider stop caption creation failed");
+            n.label_windows[i] = h;
+            if (dispatcher)
+                dispatcher->children.emplace(h, this);
+            SetWindowSubclass(h, appearance_aux_proc, reinterpret_cast<UINT_PTR>(&n),
+                              reinterpret_cast<DWORD_PTR>(&n));
+        }
+        if (auto h = n.label_windows[i])
+        {
+            if (show)
+            {
+                SetWindowTextW(h, n.labels[i].c_str());
+                SendMessageW(h, WM_SETFONT,
+                             reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_SECONDARY).font), TRUE);
+                const auto fraction =
+                    maximum > minimum
+                        ? std::clamp((n.label_values[i] - minimum) / (maximum - minimum), 0.0, 1.0)
+                        : 0.;
+                const int x =
+                    r.left + channel.left + int(std::lround((channel.right - channel.left) * fraction));
+                const int half =
+                    int(std::ceil(ui_text_width(this, n.labels[i], AG_UI_FONT_SECONDARY) * s / 2)) + 2;
+                MoveWindow(h, x - half, r.bottom, 2 * half, int(std::lround(a.slider_stop_height * s)), TRUE);
+            }
+            ShowWindow(h, visible && show ? SW_SHOWNA : SW_HIDE);
+        }
+    }
+    (void)center;
+}
+void Control::appearance_changed()
+{
+    require(ui_control_supported(type), L"Control kind has no appearance opt-in");
+    auto &n = *presentation;
+    n.owner = this;
+    n.control_kind = type;
+    if (n.style.role == AG_UI_AP_AUTO)
+    {
+        n.style.role = ui_control_role(type);
+        if (type == AG_LABEL || type == AG_EDIT || type == AG_NUMERIC || type == AG_PANEL)
+            n.style.font_role = AG_UI_FONT_DATA;
+    }
+    if (type == AG_EDIT || type == AG_NUMERIC)
+    {
+        const auto mode = SendMessageW(hwnd, EM_GETTEXTMODE, 0, 0);
+        if ((n.profile.fonts[n.style.font_role].flags & AG_UI_FONT_TABULAR) && (mode & TM_PLAINTEXT))
+        {
+            require(!GetWindowTextLengthW(hwnd) && !SendMessageW(hwnd, EM_CANUNDO, 0, 0),
+                    L"Create tabular editors with UiControl before text/undo exists");
+            require(SendMessageW(hwnd, EM_SETTEXTMODE, TM_RICHTEXT | TM_MULTICODEPAGE | TM_MULTILEVELUNDO,
+                                 0) == 0,
+                    L"Appearance edit mode unavailable");
+        }
+        n.literal_mode = (SendMessageW(hwnd, EM_GETTEXTMODE, 0, 0) & TM_RICHTEXT) != 0;
+    }
+    n.caption = read_text();
+    auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    auto ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (type == AG_BUTTON)
+        style = (style & ~LONG_PTR(BS_TYPEMASK)) | BS_OWNERDRAW;
+    if (type == AG_LABEL)
+        style = (style & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW | SS_NOPREFIX;
+    if (type == AG_EDIT || type == AG_NUMERIC)
+    {
+        style &= ~LONG_PTR(WS_BORDER);
+        ex &= ~LONG_PTR(WS_EX_CLIENTEDGE);
+        if (n.literal_mode)
+            style |= ES_NOOLEDRAGDROP;
+    }
+    if (type == AG_PANEL)
+    {
+        if (n.style.flags & AG_UI_AP_PANEL_SCROLL)
+            style |= WS_VSCROLL;
+        else
+        {
+            if (scroll)
+                scroll_to(0);
+            style &= ~LONG_PTR(WS_VSCROLL);
+            ShowScrollBar(hwnd, SB_VERT, FALSE);
+        }
+    }
+    if (type == AG_SLIDER)
+    {
+        style = (style & ~LONG_PTR(TBS_AUTOTICKS)) | TBS_NOTICKS | TBS_FIXEDLENGTH;
+        SendMessageW(hwnd, TBM_CLEARTICS, FALSE, 0);
+        SendMessageW(hwnd, TBM_SETTHUMBLENGTH, int(std::lround(n.profile.slider_thumb * dpi(hwnd) / 96.f)),
+                     0);
+    }
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    {
+        UiFormatting guard(this);
+        SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, n.style.font_role).font), TRUE);
+    }
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (has_bounds)
+        check(ag_bounds_set(this, layout_bounds), L"Appearance group layout failed");
+    appearance_text_layout();
+    appearance_layout();
+    Object::appearance_changed();
+}
+bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
+{
+    if (!presentation)
+        return false;
+    auto &n = *presentation;
+    auto &a = n.profile;
+    auto colors = appearance_colors();
+    const float s = dpi(hwnd) / 96.f;
+    RECT box = item.rcItem;
+    if (item.hwndItem == value_label)
+    {
+        {
+            UiPaintSession background(this, item.hDC, box);
+            background.fill(box, colors.background);
+            background.finish();
+        }
+        ui_text(this, item.hDC, box, n.value_text, AG_UI_FONT_VALUE, colors.text, AG_UI_ALIGN_RIGHT, false,
+                false);
+        return true;
+    }
+    for (uint32_t i = 0; i < 5; ++i)
+        if (item.hwndItem == n.label_windows[i])
+        {
+            {
+                UiPaintSession background(this, item.hDC, box);
+                background.fill(box, colors.background);
+                background.finish();
+            }
+            const bool current = std::abs(value() - n.label_values[i]) < .000001;
+            ui_text(this, item.hDC, box, n.labels[i], AG_UI_FONT_SECONDARY,
+                    current ? a.accent : colors.secondary, AG_UI_ALIGN_CENTER, current, false);
+            return true;
+        }
+    if (item.hwndItem != hwnd)
+        return false;
+    const bool selected = style_flags & AG_STYLE_SELECTED;
+    const bool focus = (item.itemState & ODS_FOCUS) || GetFocus() == hwnd;
+    if (type == AG_SLIDER)
+    {
+        RECT channel{}, thumb{};
+        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+        SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+        UiPaintSession draw(this, item.hDC, box);
+        draw.fill(box, colors.background);
+        const LONG y = (channel.top + channel.bottom) / 2;
+        POINT left{channel.left, y}, right{channel.right, y};
+        draw.line(left, right, a.track, a.slider_track);
+        if (n.style.flags & AG_UI_AP_SLIDER_STOPS)
+        {
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                const auto fraction =
+                    n.label_count == 5 && maximum > minimum
+                        ? std::clamp((n.label_values[i] - minimum) / (maximum - minimum), 0.0, 1.0)
+                        : i / 4.;
+                const LONG x = channel.left + LONG(std::lround((channel.right - channel.left) * fraction)),
+                           radius = LONG(std::lround(3 * s));
+                draw.circle({x - radius, y - radius, x + radius, y + radius}, a.progress, a.progress, 0);
+            }
+        }
+        const LONG x = (thumb.left + thumb.right) / 2;
+        const bool imported = (GetWindowLongPtrW(hwnd, GWL_STYLE) & TBS_NOTHUMB) != 0;
+        if (!imported)
+        {
+            draw.line(left, {x, y}, IsWindowEnabled(hwnd) ? a.progress : a.disabled_text, a.slider_track);
+            const LONG radius =
+                std::max(2L, std::min(thumb.right - thumb.left, thumb.bottom - thumb.top) / 2);
+            draw.circle({x - radius, y - radius, x + radius, y + radius},
+                        IsWindowEnabled(hwnd) ? a.thumb : a.disabled,
+                        IsWindowEnabled(hwnd) ? a.thumb_border : a.disabled_text, focus ? 2.5f : 2.f);
+        }
+        draw.finish();
+        return true;
+    }
+    UiPaintSession draw(this, item.hDC, box);
+    if (type == AG_LABEL)
+        draw.fill(box, colors.background);
+    else if (type == AG_CHECKBOX)
+    {
+        draw.fill(box, colors.background);
+        const LONG check_extent = LONG(std::lround(a.checkbox_extent * s));
+        RECT check{box.left, box.top + (box.bottom - box.top - check_extent) / 2, box.left + check_extent,
+                   box.top + (box.bottom - box.top + check_extent) / 2};
+        auto c = colors;
+        const bool on = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (on)
+        {
+            c.background = IsWindowEnabled(hwnd) ? a.accent : a.disabled;
+            c.border = IsWindowEnabled(hwnd) ? a.accent : a.disabled_border;
+        }
+        draw.box(check, c, focus, false);
+        if (on)
+        {
+            const LONG x = check.left + LONG(4 * s), y = check.top + LONG(9 * s);
+            draw.line({x, y}, {x + LONG(4 * s), y + LONG(4 * s)}, a.on_accent, 1.5f);
+            draw.line({x + LONG(4 * s), y + LONG(4 * s)}, {x + LONG(11 * s), y - LONG(4 * s)}, a.on_accent,
+                      1.5f);
+        }
+    }
+    else
+        draw.box(box, colors, focus, true);
+    RECT content{box.left + LONG(std::lround(n.style.insets.left * s)),
+                 box.top + LONG(std::lround(n.style.insets.top * s)),
+                 box.right - LONG(std::lround(n.style.insets.right * s)),
+                 box.bottom - LONG(std::lround(n.style.insets.bottom * s))};
+    if (type == AG_CHECKBOX)
+        content.left += LONG(std::lround((a.checkbox_extent + a.checkbox_gap) * s));
+    const bool disclosure = n.style.disclosure && (!(n.style.flags & AG_UI_AP_DISCLOSURE_SELECTED) ||
+                                                   selected || n.expanded || n.style.expanded);
+    if (disclosure)
+    {
+        const LONG w = LONG(std::lround(a.disclosure_width * s));
+        RECT mark{content.right - w, content.top, content.right, content.bottom};
+        draw.mark(mark, selected && n.style.disclosure == AG_UI_DISCLOSURE_RIGHT ? a.stripe : colors.text,
+                  n.style.disclosure == AG_UI_DISCLOSURE_RIGHT);
+        content.right -= w + LONG(std::lround(a.icon_gap * s));
+    }
+    if (n.icon && !(n.style.flags & AG_UI_AP_ICON_ONLY) && n.style.alignment == AG_UI_ALIGN_CENTER)
+    {
+        const LONG total = LONG(std::ceil(
+            (n.icon_layout.width + a.icon_gap + ui_text_width(this, n.caption, n.style.font_role, selected)) *
+            s));
+        if (total < content.right - content.left)
+        {
+            content.left += (content.right - content.left - total) / 2;
+            content.right = content.left + total;
+        }
+    }
+    if (n.icon)
+    {
+        const LONG w = LONG(std::lround(n.icon_layout.width * s)),
+                   h = LONG(std::lround(n.icon_layout.height * s));
+        RECT icon{content.left, (content.top + content.bottom - h) / 2, content.left + w,
+                  (content.top + content.bottom + h) / 2};
+        if (n.style.flags & AG_UI_AP_ICON_ONLY)
+        {
+            icon.left = (box.left + box.right - w) / 2;
+            icon.right = icon.left + w;
+        }
+        else if (n.icon_layout.placement == AG_UI_ICON_TRAILING)
+        {
+            icon.right = content.right;
+            icon.left = icon.right - w;
+            content.right = icon.left - LONG(a.icon_gap * s);
+        }
+        else
+            content.left = icon.right + LONG(a.icon_gap * s);
+        draw.icon(icon, colors.text);
+    }
+    draw.finish();
+    if (!(n.style.flags & AG_UI_AP_ICON_ONLY))
+    {
+        auto alignment = n.style.alignment;
+        if (alignment == AG_UI_ALIGN_AUTO)
+            alignment = style_flags & AG_STYLE_ALIGN_RIGHT    ? AG_UI_ALIGN_RIGHT
+                        : style_flags & AG_STYLE_ALIGN_CENTER ? AG_UI_ALIGN_CENTER
+                                                              : AG_UI_ALIGN_LEFT;
+        if (n.icon && alignment == AG_UI_ALIGN_CENTER)
+            alignment = AG_UI_ALIGN_LEFT;
+        ui_text(this, item.hDC, content, n.caption, n.style.font_role, colors.text, alignment, selected,
+                n.style.flags & AG_UI_AP_ELLIPSIS, type == AG_LABEL && !(n.style.flags & AG_UI_AP_ELLIPSIS));
+    }
+    return true;
+}
+void Control::appearance_metrics(const wchar_t *text, float width, ag_ui_metrics &m)
+{
+    ui_metrics_base(this, text, width, m);
+    auto &n = *presentation;
+    m.font = ui_font(this, n.style.font_role, bool(style_flags & AG_STYLE_SELECTED)).metrics;
+    const float s = dpi(hwnd) / 96.f;
+    if (type == AG_PANEL)
+    {
+        RECT c{};
+        GetClientRect(hwnd, &c);
+        m.content = {0, 0, c.right / s, c.bottom / s};
+        m.minimum = {0, 0};
+        m.preferred = {m.control.right, m.control.bottom};
+    }
+    if (type == AG_CHECKBOX)
+    {
+        m.preferred.x += n.profile.checkbox_extent + n.profile.checkbox_gap;
+        m.minimum.x += n.profile.checkbox_extent + n.profile.checkbox_gap;
+        m.content.left += n.profile.checkbox_extent + n.profile.checkbox_gap;
+        m.minimum.y =
+            std::max(m.minimum.y, n.profile.checkbox_extent + n.style.insets.top + n.style.insets.bottom);
+        m.preferred.y = std::max(m.preferred.y, m.minimum.y);
+    }
+    if (type == AG_SLIDER)
+    {
+        RECT r{};
+        GetWindowRect(hwnd, &r);
+        MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&r), 2);
+        const auto base = pixels(layout_bounds, dpi(parent));
+        const int off = panel_scroll_offset(parent);
+        const float x = (r.left - base.left) / s, y = (r.top - base.top + off) / s;
+        m.control = {x, y, x + (r.right - r.left) / s, y + (r.bottom - r.top) / s};
+        RECT channel{};
+        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+        m.channel = {x + channel.left / s, y + channel.top / s, x + channel.right / s,
+                     y + channel.bottom / s};
+        m.value_reserve = (n.style.flags & AG_UI_AP_SLIDER_VALUE)
+                              ? n.profile.slider_value_width + n.profile.slider_value_gap
+                              : 0;
+        m.value = {m.control.right + n.profile.slider_value_gap, 0, m.control.right + m.value_reserve,
+                   m.control.bottom};
+        m.content = m.channel;
+        m.font = ui_font(this, AG_UI_FONT_VALUE).metrics;
+        m.baseline = (m.control.top + m.control.bottom - m.font.line_height) / 2 + m.font.ascent;
+        m.minimum = {64 + m.value_reserve,
+                     std::max({32.f, n.profile.slider_thumb + 4, m.font.line_height + 4}) +
+                         ((n.style.flags & AG_UI_AP_SLIDER_STOPS) ? n.profile.slider_stop_height : 0)};
+        m.preferred = {m.minimum.x + 64, m.minimum.y};
+    }
+    if ((type == AG_EDIT || type == AG_NUMERIC) && !n.composing)
+    {
+        RECT window{};
+        GetWindowRect(hwnd, &window);
+        POINT origin{};
+        ClientToScreen(hwnd, &origin);
+        const float frame_x = (origin.x - window.left) / s, frame_y = (origin.y - window.top) / s;
+        const float difference = frame_y - m.border;
+        m.minimum.y += 2 * difference;
+        m.preferred.y += 2 * difference;
+        m.minimum.x += 2 * (frame_x - m.border);
+        m.preferred.x += 2 * (frame_x - m.border);
+        m.border = frame_y;
+        ComPtr<IRichEditOle> ole;
+        if (SendMessageW(hwnd, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(ole.GetAddressOf())))
+        {
+            ComPtr<ITextDocument> document;
+            if (SUCCEEDED(ole.As(&document)))
+            {
+                ComPtr<ITextRange> range;
+                if (SUCCEEDED(document->Range(0, 0, &range)))
+                {
+                    LONG x{}, y{};
+                    if (range->GetPoint(tomStart | tomClientCoord | tomAllowOffClient | TA_BASELINE, &x,
+                                        &y) == S_OK)
+                        m.baseline = y / s + m.border;
+                }
+            }
+        }
+        RECT r{};
+        SendMessageW(hwnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&r));
+        m.content = {r.left / s + m.border, r.top / s + m.border, r.right / s + m.border,
+                     r.bottom / s + m.border};
+        if (extension && extension->field && extension->cells)
+        {
+            m.minimum.x = extension->cells * (m.font.line_height + 4);
+            m.preferred.x = m.minimum.x;
+        }
+    }
+    if (type == AG_LABEL && !(n.style.flags & AG_UI_AP_ELLIPSIS) && width > 0)
+    {
+        auto dc = GetDC(hwnd);
+        auto old = SelectObject(dc, ui_font(this, n.style.font_role).font);
+        RECT r{0, 0,
+               std::max(1L, LONG(std::lround((width - n.style.insets.left - n.style.insets.right) * s))), 0};
+        const auto &value = text ? std::wstring(text) : n.caption;
+        DrawTextW(dc, value.c_str(), int(value.size()), &r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        ReleaseDC(hwnd, dc);
+        m.preferred = {std::max(width, r.right / s + n.style.insets.left + n.style.insets.right),
+                       r.bottom / s + n.style.insets.top + n.style.insets.bottom};
+        m.baseline = n.style.insets.top + m.font.ascent;
+    }
+}
+bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
+{
+    if (!presentation)
+        return false;
+    auto &n = *presentation;
+    if (m == WM_IME_STARTCOMPOSITION)
+        n.composing = true;
+    if (m == WM_IME_ENDCOMPOSITION)
+    {
+        result = DefSubclassProc(hwnd, m, w, l);
+        n.composing = false;
+        appearance_text_layout();
+        return true;
+    }
+    if (m == WM_MOUSEMOVE && !n.hot)
+    {
+        n.hot = true;
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&track);
+        ui_invalidate(this);
+    }
+    if (m == WM_MOUSELEAVE && n.hot)
+    {
+        n.hot = false;
+        ui_invalidate(this);
+    }
+    if (m == WM_ENABLE || m == WM_SETFOCUS || m == WM_KILLFOCUS)
+    {
+        ui_invalidate(this);
+        if (type == AG_EDIT || type == AG_NUMERIC)
+            appearance_text_layout();
+    }
+    if ((type == AG_EDIT || type == AG_NUMERIC) && n.literal_mode)
+    {
+        if (m == WM_SETTEXT && !n.formatting)
+        {
+            result = appearance_literal_set(reinterpret_cast<const wchar_t *>(l));
+            return true;
+        }
+        if (m == WM_PASTE || m == EM_PASTESPECIAL ||
+            (m == WM_KEYDOWN && ((w == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) ||
+                                 (w == VK_INSERT && (GetKeyState(VK_SHIFT) & 0x8000)))))
+        {
+            paste_literal_clipboard(hwnd);
+            result = 0;
+            return true;
+        }
+        if (m == WM_CHAR && w == 22)
+        {
+            result = 0;
+            return true;
+        }
+        if (m == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            (w == 'B' || w == 'I' || w == 'U' || w == 'E' || w == 'J' || w == 'L' || w == 'R' ||
+             w == VK_OEM_PLUS || w == VK_OEM_COMMA || w == VK_OEM_PERIOD))
+        {
+            result = 0;
+            return true;
+        }
+    }
+    if (m == WM_SETTEXT)
+    {
+        result = DefSubclassProc(hwnd, m, w, l);
+        n.caption = read_text();
+        ui_invalidate(this);
+        return true;
+    }
+    if (m == WM_SETFONT)
+    {
+        const auto old = extra().formatting;
+        extra().formatting = true;
+        result = DefSubclassProc(hwnd, m, reinterpret_cast<WPARAM>(ui_font(this, n.style.font_role).font), l);
+        extra().formatting = old;
+        appearance_text_layout();
+        return true;
+    }
+    if ((type == AG_EDIT || type == AG_NUMERIC) && m == WM_NCCALCSIZE)
+    {
+        const int frame = extension && extension->field && extension->cells
+                              ? 0
+                              : int(std::lround(std::max(n.profile.border_width, n.profile.focus_width) *
+                                                dpi(hwnd) / 96.f));
+        RECT *r = w ? &reinterpret_cast<NCCALCSIZE_PARAMS *>(l)->rgrc[0] : reinterpret_cast<RECT *>(l);
+        InflateRect(r, -frame, -frame);
+        result = 0;
+        return true;
+    }
+    if ((type == AG_EDIT || type == AG_NUMERIC) && m == WM_NCPAINT)
+    {
+        auto dc = GetWindowDC(hwnd);
+        auto saved = SaveDC(dc);
+        RECT window{}, client{};
+        GetWindowRect(hwnd, &window);
+        GetClientRect(hwnd, &client);
+        POINT origin{};
+        ClientToScreen(hwnd, &origin);
+        ExcludeClipRect(dc, origin.x - window.left, origin.y - window.top,
+                        origin.x - window.left + client.right, origin.y - window.top + client.bottom);
+        RECT r{0, 0, window.right - window.left, window.bottom - window.top};
+        ui_box(this, dc, r, appearance_colors(), GetFocus() == hwnd, false);
+        RestoreDC(dc, saved);
+        ReleaseDC(hwnd, dc);
+        result = 0;
+        return true;
+    }
+    if (m == WM_SIZE)
+    {
+        if (extension && extension->transaction)
+            extension->cancel();
+        result = DefSubclassProc(hwnd, m, w, l);
+        appearance_text_layout();
+        appearance_layout();
+        if (type == AG_PANEL)
+        {
+            if (n.style.flags & AG_UI_AP_PANEL_SCROLL)
+            {
+                extent = int(extent_dip * dpi(hwnd) / 96);
+                scroll_to(scroll);
+            }
+            else
+                ShowScrollBar(hwnd, SB_VERT, FALSE);
+        }
+        return true;
+    }
+    if ((m == WM_SHOWWINDOW || m == WM_WINDOWPOSCHANGED) && type == AG_SLIDER)
+        appearance_layout();
+    if (type == AG_PANEL && !(n.style.flags & AG_UI_AP_PANEL_SCROLL) &&
+        (m == WM_MOUSEWHEEL || m == WM_VSCROLL))
+    {
+        result = 0;
+        return true;
+    }
+    if (m == WM_ERASEBKGND &&
+        (type == AG_PANEL || type == AG_LABEL || type == AG_SLIDER || type == AG_CHECKBOX))
+    {
+        result = 1;
+        return true;
+    }
+    if ((m == WM_PAINT || m == WM_PRINTCLIENT) &&
+        (type == AG_PANEL || type == AG_LABEL || type == AG_BUTTON || type == AG_SLIDER ||
+         type == AG_CHECKBOX))
+    {
+        PAINTSTRUCT ps{};
+        HDC dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : BeginPaint(hwnd, &ps);
+        RECT r{};
+        GetClientRect(hwnd, &r);
+        if (type == AG_PANEL)
+        {
+            UiPaintSession draw(this, dc, r);
+            draw.fill(r, appearance_colors().background);
+            draw.finish();
+        }
+        else
+        {
+            DRAWITEMSTRUCT item{};
+            item.hwndItem = hwnd;
+            item.hDC = dc;
+            item.rcItem = r;
+            item.itemState =
+                (GetFocus() == hwnd ? ODS_FOCUS : 0) | (!IsWindowEnabled(hwnd) ? ODS_DISABLED : 0);
+            appearance_draw_item(item);
+        }
+        if (m == WM_PAINT)
+            EndPaint(hwnd, &ps);
+        result = 0;
+        return true;
+    }
+    return false;
+}
+} // namespace ag
+ag_result ag_ui_control_create(ag_handle h, void *parent, const ag_control_desc *desc,
+                               const ag_ui_appearance *appearance, const ag_ui_presentation *style,
+                               ag_event_fn callback, void *user, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            output(out);
+            auto context = get<Context>(h, Kind::Context);
+            context->ui();
+            require(desc && ui_control_supported(desc->kind), L"Unsupported styled control kind");
+            auto p = std::make_unique<Control>(context, *desc, callback, user);
+            p->presentation = ui_copy_presentation(appearance, style);
+            p->callback = callback;
+            p->user = user;
+            auto d = *desc;
+            if (d.kind == AG_EDIT)
+                d.text = L"";
+            p->create(static_cast<HWND>(parent), d);
+            p->appearance_changed();
+            if (desc->kind == AG_EDIT && desc->text)
+            {
+                ++p->silent_text;
+                auto result = p->appearance_literal_set(desc->text);
+                --p->silent_text;
+                require(result != FALSE, L"Initial literal editor text failed");
+            }
+            *out = p.release();
+        });
+}

@@ -204,3 +204,12 @@ EXPORTS
     ag_ui_popup_edit @202
     ag_ui_swatch_create @203
     ag_ui_swatch_bind @204
+
+    ag_ui_appearance_defaults @205
+    ag_ui_presentation_defaults @206
+    ag_ui_control_create @207
+    ag_ui_presentation_set @208
+    ag_ui_metrics_get @209
+    ag_ui_icon_set @210
+    ag_ui_slider_labels_set @211
+    ag_ui_popup_bind_ex @212

@@ -45,12 +45,15 @@ static void cancel_button_tree(HWND root) noexcept
     // Visit only opted-in library buttons, before hiding/rebuilding the tree.
     if (GetPropW(root, button_edges_property))
         SendMessageW(root, WM_CANCELMODE, 0, 0);
-    EnumChildWindows(root, [](HWND child, LPARAM) -> BOOL
-    {
-        if (GetPropW(child, button_edges_property))
-            SendMessageW(child, WM_CANCELMODE, 0, 0);
-        return TRUE;
-    }, 0);
+    EnumChildWindows(
+        root,
+        [](HWND child, LPARAM) -> BOOL
+        {
+            if (GetPropW(child, button_edges_property))
+                SendMessageW(child, WM_CANCELMODE, 0, 0);
+            return TRUE;
+        },
+        0);
 }
 static HWND enclosing_panel(HWND child) noexcept
 {
@@ -90,15 +93,21 @@ static bool route_panel_wheel(HWND from, WPARAM w, LPARAM l) noexcept
 }
 struct Window final : Object
 {
-    struct Shortcut {uint32_t key,modifiers,id;};std::vector<Shortcut> shortcuts;
+    struct Shortcut
+    {
+        uint32_t key, modifiers, id;
+    };
+    std::vector<Shortcut> shortcuts;
     ag_event_fn callback{};
     void *user{};
     Tray *tray{};
     bool exiting{};
     bool defer_close{};
-    HWND dialog_owner{}; bool owner_disabled{}, modeless{};
-    bool borderless{}; WINDOWPLACEMENT restored{sizeof(WINDOWPLACEMENT)};
-    DWORD restored_style{},restored_exstyle{};
+    HWND dialog_owner{};
+    bool owner_disabled{}, modeless{};
+    bool borderless{};
+    WINDOWPLACEMENT restored{sizeof(WINDOWPLACEMENT)};
+    DWORD restored_style{}, restored_exstyle{};
     uint32_t minimum_width{}, minimum_height{};
     HANDLE instance_mutex{};
     UINT activate_message{};
@@ -111,7 +120,8 @@ struct Window final : Object
     ~Window()
     {
         refresh.reset();
-        if(owner_disabled && IsWindow(dialog_owner))EnableWindow(dialog_owner,TRUE);
+        if (owner_disabled && IsWindow(dialog_owner))
+            EnableWindow(dialog_owner, TRUE);
         if (hwnd)
             DestroyWindow(hwnd);
         if (instance_mutex)
@@ -275,7 +285,8 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
         return DefWindowProcW(h, m, w, l);
     try
     {
-        if (ui_window_message(p, m, w)) return 0;
+        if (ui_window_message(p, m, w))
+            return 0;
         if (p->activate_message && m == p->activate_message)
         {
             ShowWindow(h, SW_RESTORE);
@@ -290,16 +301,33 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
         switch (m)
         {
         case WM_ACTIVATE:
-            if (LOWORD(w)==WA_INACTIVE) cancel_button_tree(h);
+            if (LOWORD(w) == WA_INACTIVE)
+                cancel_button_tree(h);
             break;
         case WM_KEYDOWN:
-            if(!p->dialog_owner && IsWindowEnabled(h)){uint32_t mods=(GetKeyState(VK_SHIFT)<0?1:0)|(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?4:0);for(auto &s:p->shortcuts)if(s.key==w && (s.modifiers&7)==mods){if((!(l & (LPARAM(1)<<30)) || (s.modifiers&AG_SHORTCUT_REPEAT)) && p->callback)p->callback(p->user,s.id,AG_SHORTCUT,0);return 0;}}
+            if (!p->dialog_owner && IsWindowEnabled(h))
+            {
+                uint32_t mods = (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) | (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) |
+                                (GetKeyState(VK_MENU) < 0 ? 4 : 0);
+                for (auto &s : p->shortcuts)
+                    if (s.key == w && (s.modifiers & 7) == mods)
+                    {
+                        if ((!(l & (LPARAM(1) << 30)) || (s.modifiers & AG_SHORTCUT_REPEAT)) && p->callback)
+                            p->callback(p->user, s.id, AG_SHORTCUT, 0);
+                        return 0;
+                    }
+            }
             break;
         case WM_CONTEXTMENU:
-            if(context_request(p,l))return 0;
+            if (context_request(p, l))
+                return 0;
             break;
         case WM_COMMAND:
-            if(p->dialog_owner && (LOWORD(w)==IDOK || LOWORD(w)==IDCANCEL) && !l){p->event(LOWORD(w)==IDOK?AG_DIALOG_ACCEPT:AG_DIALOG_CANCEL);return 0;}
+            if (p->dialog_owner && (LOWORD(w) == IDOK || LOWORD(w) == IDCANCEL) && !l)
+            {
+                p->event(LOWORD(w) == IDOK ? AG_DIALOG_ACCEPT : AG_DIALOG_CANCEL);
+                return 0;
+            }
             break;
         case WM_MOUSEWHEEL:
             if (route_panel_wheel(h, w, l))
@@ -432,7 +460,11 @@ LRESULT CALLBACK Window::proc(HWND h, UINT m, WPARAM w, LPARAM l) noexcept
             return 0;
         case WM_NCDESTROY:
             ui_window_retire(h);
-            if(p->owner_disabled && IsWindow(p->dialog_owner)){EnableWindow(p->dialog_owner,TRUE);p->owner_disabled=false;}
+            if (p->owner_disabled && IsWindow(p->dialog_owner))
+            {
+                EnableWindow(p->dialog_owner, TRUE);
+                p->owner_disabled = false;
+            }
             RemovePropW(h, window_property);
             p->refresh.reset();
             p->hwnd = nullptr;
@@ -468,8 +500,10 @@ struct TranscriptData
         while (first < last)
         {
             const auto middle = first + (last - first) / 2;
-            if (breaks[middle] - middle < cp) first = middle + 1;
-            else last = middle;
+            if (breaks[middle] - middle < cp)
+                first = middle + 1;
+            else
+                last = middle;
         }
         return cp + uint32_t(first);
     }
@@ -486,10 +520,10 @@ struct ControlExtension
     uint32_t role{}, cells{}, field_flags{}, slider_step{1};
     bool field{}, compact{}, imported{}, transaction{}, ending{}, busy{}, formatting{}, hover{};
     double original{}, exact{};
-    bool original_imported{},has_preview{},label_cached{};
+    bool original_imported{}, has_preview{}, label_cached{};
     double last_preview{};
     std::wstring imported_label, original_label, display_cache;
-    std::array<HWND,7> grid_windows{};
+    std::array<HWND, 7> grid_windows{};
     RECT grid_bounds{};
     int cell_extent{};
     DisclosureMark disclosure_mark;
@@ -511,7 +545,7 @@ struct ControlExtension
     LRESULT protected_edit(const ENPROTECTED &);
     void layout_grid();
     void paint_grid(HDC);
-    static LRESULT CALLBACK grid_proc(HWND,UINT,WPARAM,LPARAM) noexcept;
+    static LRESULT CALLBACK grid_proc(HWND, UINT, WPARAM, LPARAM) noexcept;
     bool valid(std::wstring_view text) const;
     bool insertion(std::wstring_view text) const;
     void hover_end();
@@ -610,26 +644,52 @@ struct Control final : Object
     }
     ~Control()
     {
-        if (extension) { extension->callback = nullptr; extension->cancel(); }
+        if (presentation)
+            for (auto &h : presentation->label_windows)
+                if (h)
+                {
+                    unregister_child(parent, h);
+                    DestroyWindow(h);
+                    h = nullptr;
+                }
+        if (extension)
+        {
+            extension->callback = nullptr;
+            extension->cancel();
+        }
         if (hwnd)
             cancel_button_tree(hwnd);
         if (tabs)
             std::erase(tabs->pages, this);
         for (auto page : pages)
             page->tabs = nullptr;
-        unregister_child(parent,value_label);
+        unregister_child(parent, value_label);
         unregister_child(parent, hwnd);
         if (hwnd)
             DestroyWindow(hwnd);
         if (value_label)
             DestroyWindow(value_label);
     }
-    bool callback_active() const override { return extension && extension->busy; }
+    bool callback_active() const override
+    {
+        return extension && extension->busy;
+    }
     ControlExtension &extra()
     {
-        if (!extension) extension = std::make_unique<ControlExtension>(this);
+        if (!extension)
+            extension = std::make_unique<ControlExtension>(this);
         return *extension;
     }
+    RECT native_layout_rect(RECT) const override;
+    void appearance_changed() override;
+    void appearance_metrics(const wchar_t *, float, ag_ui_metrics &) override;
+    void appearance_layout();
+    void appearance_text_layout();
+    bool appearance_message(UINT, WPARAM, LPARAM, LRESULT &);
+    bool appearance_draw_item(const DRAWITEMSTRUCT &);
+    UiPaint appearance_colors() const;
+    LRESULT appearance_literal_set(const wchar_t *);
+    static LRESULT CALLBACK appearance_aux_proc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR) noexcept;
     int native_layout_height(int requested) const override
     {
         if (type != AG_CHOICE)
@@ -651,13 +711,24 @@ struct Control final : Object
     {
         if (callback)
         {
-            if(extension)
+            if (extension)
             {
-                UiCallbackScope source(this);const bool previous=extension->busy;extension->busy=true;
-                struct Reset{ControlExtension*p;bool previous;~Reset(){p->busy=previous;}}reset{extension.get(),previous};
-                callback(user,id,event_kind,value);
+                UiCallbackScope source(this);
+                const bool previous = extension->busy;
+                extension->busy = true;
+                struct Reset
+                {
+                    ControlExtension *p;
+                    bool previous;
+                    ~Reset()
+                    {
+                        p->busy = previous;
+                    }
+                } reset{extension.get(), previous};
+                callback(user, id, event_kind, value);
             }
-            else callback(user, id, event_kind, value);
+            else
+                callback(user, id, event_kind, value);
         }
     }
     void button_finish(uint32_t event_kind)
@@ -684,27 +755,37 @@ struct Control final : Object
     {
         return type == AG_CHOICE && (choice_tracking || SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0));
     }
-    bool choice_decision_enabled() const noexcept {
+    bool choice_decision_enabled() const noexcept
+    {
         return type == AG_CHOICE && (event_flags & AG_CONTROL_NOTIFY_CHOICE_DECISION);
     }
-    bool choice_interaction_busy() const {
+    bool choice_interaction_busy() const
+    {
         // Default callers retain the old native/tracking query. Opt-in callers
         // also see unresolved close settlement and decision callback dispatch.
-        return dropdown_open() || (choice_decision_enabled() &&
-               (choice_decision.active() || choice_decision_dispatching));
+        return dropdown_open() ||
+               (choice_decision_enabled() && (choice_decision.active() || choice_decision_dispatching));
     }
-    void choice_mutation_check() const {
-        require(!choice_decision_enabled() ||
-                !choice_interaction_busy(),
+    void choice_mutation_check() const
+    {
+        require(!choice_decision_enabled() || !choice_interaction_busy(),
                 L"Choice decision interaction is active", HRESULT_FROM_WIN32(ERROR_BUSY));
     }
-    void choice_emit(ChoiceDecision decision) {
-        if (decision.kind == ChoiceDecisionKind::none) return;
+    void choice_emit(ChoiceDecision decision)
+    {
+        if (decision.kind == ChoiceDecisionKind::none)
+            return;
         choice_decision_dispatching = true;
-        try {
+        try
+        {
             event(decision.kind == ChoiceDecisionKind::accepted ? AG_CHOICE_ACCEPTED : AG_CHOICE_CANCELLED,
                   double(decision.index));
-        } catch (...) { choice_decision_dispatching = false; throw; }
+        }
+        catch (...)
+        {
+            choice_decision_dispatching = false;
+            throw;
+        }
         choice_decision_dispatching = false;
     }
     void begin_update()
@@ -756,8 +837,13 @@ struct Control final : Object
             return 0;
         if (key == VK_TAB && (event_flags & AG_CONTROL_NAV_TAB))
             return (GetKeyState(VK_SHIFT) & 0x8000) ? AG_NAV_TAB_PREVIOUS : AG_NAV_TAB_NEXT;
-        if(event_flags&AG_CONTROL_NAV_HORIZONTAL)
-        {if(key==VK_LEFT)return AG_NAV_LEFT;if(key==VK_RIGHT)return AG_NAV_RIGHT;}
+        if (event_flags & AG_CONTROL_NAV_HORIZONTAL)
+        {
+            if (key == VK_LEFT)
+                return AG_NAV_LEFT;
+            if (key == VK_RIGHT)
+                return AG_NAV_RIGHT;
+        }
         if (event_flags & AG_CONTROL_NAV_VERTICAL)
             switch (key)
             {
@@ -856,7 +942,11 @@ struct Control final : Object
     }
     void update_label()
     {
-        if (extension && extension->compact) { extension->label(); return; }
+        if (extension && extension->compact)
+        {
+            extension->label();
+            return;
+        }
         if (!value_label)
             return;
         auto label = numeric_text(value(), 6) + (unit.empty() ? L"" : L" " + unit);
@@ -930,10 +1020,14 @@ struct Control final : Object
         if (!text_control())
             return;
         const auto &theme = context->theme;
-        const auto c = type == AG_STATUS && state == 1 ? theme.warning
-                       : type == AG_STATUS && state == 2 ? theme.error
-                       : type == AG_STATUS && state == 3 ? theme.success
-                                    : extension && (extension->role==AG_UI_ROLE_MUTED || extension->role==AG_UI_ROLE_READONLY) ? theme.muted : theme.foreground;
+        const auto c =
+            presentation                      ? appearance_colors().text
+            : type == AG_STATUS && state == 1 ? theme.warning
+            : type == AG_STATUS && state == 2 ? theme.error
+            : type == AG_STATUS && state == 3 ? theme.success
+            : extension && (extension->role == AG_UI_ROLE_MUTED || extension->role == AG_UI_ROLE_READONLY)
+                ? theme.muted
+                : theme.foreground;
         CHARFORMAT2W format{};
         format.cbSize = sizeof(format);
         format.dwMask = CFM_COLOR;
@@ -1030,6 +1124,15 @@ struct Control final : Object
     }
     void scroll_to(int y)
     {
+        if (presentation && !(presentation->style.flags & AG_UI_AP_PANEL_SCROLL))
+        {
+            if (scroll)
+                ScrollWindowEx(hwnd, 0, scroll, nullptr, nullptr, nullptr, nullptr,
+                               SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE);
+            scroll = 0;
+            ShowScrollBar(hwnd, SB_VERT, FALSE);
+            return;
+        }
         RECT r{};
         GetClientRect(hwnd, &r);
         int next = std::clamp(y, 0, std::max(0, extent - int(r.bottom)));
@@ -1044,6 +1147,8 @@ struct Control final : Object
     }
     void draw_button(const DRAWITEMSTRUCT &item)
     {
+        if (presentation && appearance_draw_item(item))
+            return;
         const auto &t = context->theme;
         const bool selected = (style_flags & AG_STYLE_SELECTED) || (item.itemState & ODS_SELECTED);
         const bool enabled = !(item.itemState & ODS_DISABLED);
@@ -1054,8 +1159,8 @@ struct Control final : Object
             bg.g = (bg.g * 3 + t.accent.g) / 4;
             bg.b = (bg.b * 3 + t.accent.b) / 4;
         }
-        SetDCBrushColor(item.hDC,RGB(BYTE(bg.r * 255), BYTE(bg.g * 255), BYTE(bg.b * 255)));
-        FillRect(item.hDC,&item.rcItem,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetDCBrushColor(item.hDC, RGB(BYTE(bg.r * 255), BYTE(bg.g * 255), BYTE(bg.b * 255)));
+        FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         const int saved = SaveDC(item.hDC);
         const auto fg = enabled ? t.foreground : t.muted;
         SetTextColor(item.hDC, RGB(BYTE(fg.r * 255), BYTE(fg.g * 255), BYTE(fg.b * 255)));
@@ -1076,14 +1181,15 @@ struct Control final : Object
             SelectObject(item.hDC, old);
             DeleteObject(pen);
         }
-        else if(!(extension && extension->role==AG_UI_ROLE_STACK_BUTTON))
+        else if (!(extension && extension->role == AG_UI_ROLE_STACK_BUTTON))
         {
             wchar_t text[1024]{};
             GetWindowTextW(hwnd, text, 1024);
             RECT area = item.rcItem;
             area.left += MulDiv(8, dpi(hwnd), 96);
             area.right -= MulDiv(8, dpi(hwnd), 96);
-            if(extension&&extension->role==AG_UI_ROLE_SELECTOR_BUTTON)area.right-=MulDiv(16,dpi(hwnd),96);
+            if (extension && extension->role == AG_UI_ROLE_SELECTOR_BUTTON)
+                area.right -= MulDiv(16, dpi(hwnd), 96);
             const UINT alignment = style_flags & AG_STYLE_ALIGN_RIGHT    ? DT_RIGHT
                                    : style_flags & AG_STYLE_ALIGN_CENTER ? DT_CENTER
                                                                          : DT_LEFT;
@@ -1148,12 +1254,28 @@ struct Control final : Object
         auto p = found->second;
         try
         {
+            if (p->presentation && m == WM_DRAWITEM &&
+                p->appearance_draw_item(*reinterpret_cast<DRAWITEMSTRUCT *>(l)))
+                return TRUE;
+            if (p->presentation && (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT))
+            {
+                auto colors = p->appearance_colors();
+                auto dc = reinterpret_cast<HDC>(w);
+                SetTextColor(
+                    dc, RGB(BYTE(colors.text.r * 255), BYTE(colors.text.g * 255), BYTE(colors.text.b * 255)));
+                auto bg = RGB(BYTE(colors.background.r * 255), BYTE(colors.background.g * 255),
+                              BYTE(colors.background.b * 255));
+                SetBkColor(dc, bg);
+                SetDCBrushColor(dc, bg);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
             if (m == WM_DRAWITEM && reinterpret_cast<DRAWITEMSTRUCT *>(l)->hwndItem == p->hwnd &&
                 p->type == AG_BUTTON && (p->style_flags & (AG_STYLE_FLAT | AG_STYLE_FOLDOUT)))
             {
                 if (p->extension && p->extension->role >= AG_UI_ROLE_STACK_BUTTON)
                     p->extension->draw_icon(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
-                else p->draw_button(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
+                else
+                    p->draw_button(*reinterpret_cast<DRAWITEMSTRUCT *>(l));
                 return TRUE;
             }
             if (m == WM_COMMAND && reinterpret_cast<HWND>(l) == p->hwnd)
@@ -1177,9 +1299,12 @@ struct Control final : Object
                 else if ((n == CBN_DROPDOWN || n == CBN_CLOSEUP) && p->type == AG_CHOICE)
                 {
                     p->choice_tracking = n == CBN_DROPDOWN;
-                    if (p->choice_decision_enabled()) {
-                        if (p->choice_tracking) p->choice_decision.open(int32_t(p->value()));
-                        else {
+                    if (p->choice_decision_enabled())
+                    {
+                        if (p->choice_tracking)
+                            p->choice_decision.open(int32_t(p->value()));
+                        else
+                        {
                             p->choice_decision.close();
                             if (p->choice_decision.active())
                                 wincheck(PostMessageW(p->hwnd, choice_settle_message,
@@ -1194,18 +1319,27 @@ struct Control final : Object
                 {
                     // Rich Edit also reports tracking-format edits as EN_CHANGE.
                     // They update presentation, never the caller's text model.
-                    if(!p->extension->formatting)
+                    if (!p->extension->formatting)
                     {
                         p->extension->normalize_field();
                         p->extension->format_field();
                         p->extension->protect_field();
+                        if (p->presentation)
+                            p->appearance_text_layout();
                         if (!p->silent_text && (p->event_flags & AG_CONTROL_NOTIFY_TEXT))
                             p->event(AG_TEXT_CHANGED, 0);
                     }
                 }
-                else if (n == EN_CHANGE && (p->event_flags & AG_CONTROL_NOTIFY_TEXT) && !p->silent_text &&
+                else if (n == EN_CHANGE && (p->presentation || (p->event_flags & AG_CONTROL_NOTIFY_TEXT)) &&
+                         !p->silent_text &&
                          (p->type == AG_EDIT || p->type == AG_NUMERIC || p->type == AG_MULTILINE_EDIT))
-                    p->event(AG_TEXT_CHANGED, 0);
+                {
+                    if (p->presentation && !p->presentation->formatting)
+                        p->appearance_text_layout();
+                    if ((p->event_flags & AG_CONTROL_NOTIFY_TEXT) &&
+                        (!p->presentation || !p->presentation->formatting))
+                        p->event(AG_TEXT_CHANGED, 0);
+                }
                 else if (n == EN_KILLFOCUS)
                 {
                     if (p->type == AG_NUMERIC)
@@ -1216,11 +1350,17 @@ struct Control final : Object
             }
             else if (m == WM_HSCROLL && reinterpret_cast<HWND>(l) == p->hwnd && p->type == AG_SLIDER)
             {
-                if (p->extension && p->extension->compact) p->extension->preview();
-                else {p->update_label();p->event(AG_VALUE_CHANGED, p->value());}
+                if (p->extension && p->extension->compact)
+                    p->extension->preview();
+                else
+                {
+                    p->update_label();
+                    p->event(AG_VALUE_CHANGED, p->value());
+                }
             }
             else if (m == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->hwndFrom == p->hwnd &&
-                     reinterpret_cast<NMHDR *>(l)->code == EN_PROTECTED && p->extension && p->extension->field)
+                     reinterpret_cast<NMHDR *>(l)->code == EN_PROTECTED && p->extension &&
+                     p->extension->field)
                 return p->extension->protected_edit(*reinterpret_cast<ENPROTECTED *>(l));
             else if (m == WM_NOTIFY && reinterpret_cast<NMHDR *>(l)->hwndFrom == p->hwnd &&
                      reinterpret_cast<NMHDR *>(l)->code == TCN_SELCHANGE)
@@ -1229,18 +1369,20 @@ struct Control final : Object
                 p->event(AG_VALUE_CHANGED, p->value());
             }
             else if ((m == WM_CTLCOLOREDIT || m == WM_CTLCOLORSTATIC) &&
-                     (reinterpret_cast<HWND>(l) == p->hwnd || reinterpret_cast<HWND>(l)==p->value_label) &&
-                     (p->type == AG_LABEL || p->type == AG_INDICATOR || p->type == AG_PANEL || p->type==AG_SLIDER || reinterpret_cast<HWND>(l)==p->value_label))
+                     (reinterpret_cast<HWND>(l) == p->hwnd || reinterpret_cast<HWND>(l) == p->value_label) &&
+                     (p->type == AG_LABEL || p->type == AG_INDICATOR || p->type == AG_PANEL ||
+                      p->type == AG_SLIDER || reinterpret_cast<HWND>(l) == p->value_label))
             {
                 const auto &t = p->context->theme;
-                auto c = p->type == AG_INDICATOR && p->state == 1 ? t.warning
-                         : p->type == AG_INDICATOR && p->state == 2 ? t.error
-                         : p->type == AG_INDICATOR && p->state == 3 ? t.success
-                                         : p->extension && p->extension->role == AG_UI_ROLE_MUTED ? t.muted : t.foreground;
+                auto c = p->type == AG_INDICATOR && p->state == 1                 ? t.warning
+                         : p->type == AG_INDICATOR && p->state == 2               ? t.error
+                         : p->type == AG_INDICATOR && p->state == 3               ? t.success
+                         : p->extension && p->extension->role == AG_UI_ROLE_MUTED ? t.muted
+                                                                                  : t.foreground;
                 SetTextColor(reinterpret_cast<HDC>(w),
                              RGB(BYTE(c.r * 255), BYTE(c.g * 255), BYTE(c.b * 255)));
-                const auto background = RGB(BYTE(t.background.r * 255), BYTE(t.background.g * 255),
-                                            BYTE(t.background.b * 255));
+                const auto background =
+                    RGB(BYTE(t.background.r * 255), BYTE(t.background.g * 255), BYTE(t.background.b * 255));
                 SetBkColor(reinterpret_cast<HDC>(w), background);
                 SetDCBrushColor(reinterpret_cast<HDC>(w), background);
                 SetBkMode(reinterpret_cast<HDC>(w), OPAQUE);
@@ -1262,12 +1404,20 @@ struct Control final : Object
         auto p = reinterpret_cast<Control *>(data);
         try
         {
+            if (p->presentation)
+            {
+                LRESULT handled{};
+                if (p->appearance_message(m, w, l, handled))
+                    return handled;
+            }
             if (p->extension)
             {
                 LRESULT handled{};
-                if (p->extension->message(m,w,l,handled)) return handled;
+                if (p->extension->message(m, w, l, handled))
+                    return handled;
             }
-            if (m == WM_SETFONT && p->type == AG_TRANSCRIPT && p->transcript->length && !p->transcript_updating)
+            if (m == WM_SETFONT && p->type == AG_TRANSCRIPT && p->transcript->length &&
+                !p->transcript_updating)
                 return transcript_font(p, h, w, l);
             if (m == BM_CLICK && (p->event_flags & AG_CONTROL_NOTIFY_BUTTON_EDGES))
             {
@@ -1281,8 +1431,8 @@ struct Control final : Object
             }
             if ((p->event_flags & AG_CONTROL_NOTIFY_BUTTON_EDGES) && !p->button_programmatic)
             {
-                if (m == WM_KILLFOCUS || m == WM_CAPTURECHANGED || m == WM_CANCELMODE ||
-                    m == WM_DESTROY || (m == WM_ENABLE && !w) || (m == WM_SHOWWINDOW && !w) ||
+                if (m == WM_KILLFOCUS || m == WM_CAPTURECHANGED || m == WM_CANCELMODE || m == WM_DESTROY ||
+                    (m == WM_ENABLE && !w) || (m == WM_SHOWWINDOW && !w) ||
                     (m == WM_KEYDOWN && w == VK_ESCAPE) ||
                     (m == WM_WINDOWPOSCHANGING && (reinterpret_cast<WINDOWPOS *>(l)->flags & SWP_HIDEWINDOW)))
                     p->button_cancel();
@@ -1316,7 +1466,8 @@ struct Control final : Object
                         RECT client{};
                         GetClientRect(h, &client);
                         POINT point{SHORT(LOWORD(l)), SHORT(HIWORD(l))};
-                        const bool normal = IsWindowVisible(h) && IsWindowEnabled(h) &&
+                        const bool normal =
+                            IsWindowVisible(h) && IsWindowEnabled(h) &&
                             (source == 1 ? GetCapture() == h && PtInRect(&client, point) : GetFocus() == h);
                         p->button_finish(normal ? AG_BUTTON_RELEASE : AG_BUTTON_CANCEL);
                     }
@@ -1405,7 +1556,8 @@ struct Control final : Object
                                       BS_AUTOCHECKBOX);
                 SendMessageW(h, BM_SETCHECK, BST_UNCHECKED, 0);
             }
-            if (m == choice_settle_message && p->choice_decision_enabled()) {
+            if (m == choice_settle_message && p->choice_decision_enabled())
+            {
                 p->choice_emit(p->choice_decision.settle(uint64_t(w), !p->dropdown_open()));
                 return 0;
             }
@@ -1416,14 +1568,17 @@ struct Control final : Object
             }
             if (m == WM_WINDOWPOSCHANGED && p->value_label)
             {
-                if (p->extension && p->extension->compact) p->extension->layout();
-                else {
-                RECT r{};
-                GetWindowRect(h, &r);
-                MapWindowPoints(nullptr, p->parent, reinterpret_cast<POINT *>(&r), 2);
-                MoveWindow(p->value_label, r.left, r.bottom, r.right - r.left, MulDiv(24, dpi(h), 96), TRUE);
-                SendMessageW(p->value_label, WM_SETFONT,
-                             reinterpret_cast<WPARAM>(p->context->font(0, false, dpi(h))), TRUE);
+                if (p->extension && p->extension->compact)
+                    p->extension->layout();
+                else
+                {
+                    RECT r{};
+                    GetWindowRect(h, &r);
+                    MapWindowPoints(nullptr, p->parent, reinterpret_cast<POINT *>(&r), 2);
+                    MoveWindow(p->value_label, r.left, r.bottom, r.right - r.left, MulDiv(24, dpi(h), 96),
+                               TRUE);
+                    SendMessageW(p->value_label, WM_SETFONT,
+                                 reinterpret_cast<WPARAM>(p->context->font(0, false, dpi(h))), TRUE);
                 }
             }
             if (m == WM_SIZE)
@@ -1496,13 +1651,15 @@ struct Control final : Object
                     return 0;
                 }
             }
-            if (p->choice_decision_enabled() &&
-                (m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_CHAR || m == WM_UNICHAR || m == WM_MOUSEWHEEL)) {
+            if (p->choice_decision_enabled() && (m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_CHAR ||
+                                                 m == WM_UNICHAR || m == WM_MOUSEWHEEL))
+            {
                 // A closed native keyboard/type-ahead change accepts after native
                 // processing. Popup epochs exclude trailing close notifications.
                 const auto before = p->choice_decision.input(int32_t(p->value()), p->dropdown_open());
                 const auto result = DefSubclassProc(h, m, w, l);
-                p->choice_emit(p->choice_decision.finish_input(before, int32_t(p->value()), p->dropdown_open()));
+                p->choice_emit(
+                    p->choice_decision.finish_input(before, int32_t(p->value()), p->dropdown_open()));
                 return result;
             }
             if (m == WM_NCDESTROY)
@@ -1605,15 +1762,19 @@ struct Control final : Object
         if (text_control())
         {
             // Set the native plain-text contract before any initial content.
-            require(SendMessageW(hwnd, EM_SETTEXTMODE,
-                                 (type == AG_TRANSCRIPT ? TM_RICHTEXT : TM_PLAINTEXT) |
-                                     TM_MULTICODEPAGE | TM_MULTILEVELUNDO,
-                                 0) == 0,
+            require(SendMessageW(
+                        hwnd, EM_SETTEXTMODE,
+                        ((type == AG_TRANSCRIPT || (presentation && (type == AG_EDIT || type == AG_NUMERIC)))
+                             ? TM_RICHTEXT
+                             : TM_PLAINTEXT) |
+                            TM_MULTICODEPAGE | TM_MULTILEVELUNDO,
+                        0) == 0,
                     L"Plain-text control initialization failed", E_FAIL);
             SendMessageW(hwnd, EM_SETEVENTMASK, 0, ENM_CHANGE);
             SendMessageW(hwnd, EM_EXLIMITTEXT, 0,
-                         type == AG_TRANSCRIPT ? LONG_MAX - 1 :
-                         type == AG_STATUS || type == AG_MULTILINE_EDIT ? 1024 * 1024 : 32767);
+                         type == AG_TRANSCRIPT                            ? LONG_MAX - 1
+                         : type == AG_STATUS || type == AG_MULTILINE_EDIT ? 1024 * 1024
+                                                                          : 32767);
             if (type == AG_TRANSCRIPT)
             {
                 SendMessageW(hwnd, EM_AUTOURLDETECT, FALSE, 0);
@@ -1643,9 +1804,9 @@ struct Control final : Object
             SendMessageW(hwnd, TBM_SETRANGEMAX, FALSE, LPARAM(std::ceil((maximum - minimum) / step)));
             value_label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_RIGHT, r.left,
                                           r.bottom, r.right - r.left, 24, parent, nullptr, module(), nullptr);
-            wincheck(value_label!=nullptr,L"Slider value label creation failed");
-            auto dispatcher=static_cast<ParentDispatcher*>(GetPropW(parent,dispatcher_property));
-            dispatcher->children.emplace(value_label,this);
+            wincheck(value_label != nullptr, L"Slider value label creation failed");
+            auto dispatcher = static_cast<ParentDispatcher *>(GetPropW(parent, dispatcher_property));
+            dispatcher->children.emplace(value_label, this);
             SendMessageW(value_label, WM_SETFONT, reinterpret_cast<WPARAM>(context->font()), TRUE);
             set_value(d.value);
         }
@@ -1662,14 +1823,16 @@ int panel_scroll_offset(HWND parent) noexcept
 }
 bool control_tooltip_suppressed(Object *source) noexcept
 {
-    if(source->kind!=Kind::Control)return false;
-    auto control=static_cast<Control*>(source);
-    return control->extension&&control->extension->transaction;
+    if (source->kind != Kind::Control)
+        return false;
+    auto control = static_cast<Control *>(source);
+    return control->extension && control->extension->transaction;
 }
 } // namespace ag
 using namespace ag;
 #include "transcript_impl.hpp"
 #include "ui_controls_impl.hpp"
+#include "appearance_control_impl.hpp"
 ag_result ag_window_create(ag_handle c, const wchar_t *title, int32_t w, int32_t h, ag_event_fn cb,
                            void *user, ag_handle *out)
 {
@@ -1708,9 +1871,19 @@ ag_result ag_window_show(ag_handle h, uint32_t s)
         {
             auto p = get<Window>(h, Kind::Window);
             p->ui();
-            if(p->dialog_owner && !p->modeless){
-                if(s && !p->owner_disabled){p->owner_disabled=IsWindowEnabled(p->dialog_owner)!=FALSE;if(p->owner_disabled)EnableWindow(p->dialog_owner,FALSE);}
-                if(!s && p->owner_disabled){EnableWindow(p->dialog_owner,TRUE);p->owner_disabled=false;}
+            if (p->dialog_owner && !p->modeless)
+            {
+                if (s && !p->owner_disabled)
+                {
+                    p->owner_disabled = IsWindowEnabled(p->dialog_owner) != FALSE;
+                    if (p->owner_disabled)
+                        EnableWindow(p->dialog_owner, FALSE);
+                }
+                if (!s && p->owner_disabled)
+                {
+                    EnableWindow(p->dialog_owner, TRUE);
+                    p->owner_disabled = false;
+                }
             }
             ShowWindow(p->hwnd, s ? SW_RESTORE : SW_HIDE);
         });
@@ -1747,21 +1920,48 @@ ag_result ag_window_run(ag_handle h, int32_t *exit)
                         }
                 if (message.hwnd && !IsWindow(message.hwnd))
                     return IsWindow(p->hwnd) != FALSE;
-                if(canvas_interaction_route(message)) return IsWindow(p->hwnd)!=FALSE;
-                if(ui_route(message)) return IsWindow(p->hwnd)!=FALSE;
+                if (canvas_interaction_route(message))
+                    return IsWindow(p->hwnd) != FALSE;
+                if (ui_route(message))
+                    return IsWindow(p->hwnd) != FALSE;
                 const HWND root = message.hwnd ? GetAncestor(message.hwnd, GA_ROOT) : nullptr;
                 const bool library_window = root && GetPropW(root, window_property);
-                if(library_window && message.message==WM_KEYDOWN){auto target=static_cast<Window *>(GetPropW(root,window_property));if(!target->dialog_owner && IsWindowEnabled(root)){uint32_t modifiers=(GetKeyState(VK_SHIFT)<0?1:0)|(GetKeyState(VK_CONTROL)<0?2:0)|(GetKeyState(VK_MENU)<0?4:0);for(auto &shortcut:target->shortcuts)if(shortcut.key==message.wParam && shortcut.modifiers==modifiers){if(!(message.lParam & (LPARAM(1)<<30)) && target->callback)target->callback(target->user,shortcut.id,AG_SHORTCUT,0);return IsWindow(p->hwnd)!=FALSE;}}}
-                if(library_window && message.message==WM_KEYDOWN && (message.wParam==VK_RETURN || message.wParam==VK_ESCAPE)) {
-                    auto dialog=static_cast<Window *>(GetPropW(root,window_property));
-                    bool combo=SendMessageW(GetFocus(),CB_GETDROPPEDSTATE,0,0)!=0;
-                    if(dialog->dialog_owner && !combo && !(GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000)) {
-                        auto focused=GetFocus();wchar_t class_name[32]{};GetClassNameW(focused,class_name,32);
-                        const auto button_style=GetWindowLongPtrW(focused,GWL_STYLE)&BS_TYPEMASK;
-                        if(message.wParam==VK_RETURN && GetAncestor(focused,GA_ROOT)==root && !_wcsicmp(class_name,L"Button") && (button_style==BS_PUSHBUTTON || button_style==BS_DEFPUSHBUTTON))
-                            SendMessageW(focused,BM_CLICK,0,0);
-                        else dialog->event(message.wParam==VK_RETURN?AG_DIALOG_ACCEPT:AG_DIALOG_CANCEL);
-                        return IsWindow(p->hwnd)!=FALSE;
+                if (library_window && message.message == WM_KEYDOWN)
+                {
+                    auto target = static_cast<Window *>(GetPropW(root, window_property));
+                    if (!target->dialog_owner && IsWindowEnabled(root))
+                    {
+                        uint32_t modifiers = (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) |
+                                             (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) |
+                                             (GetKeyState(VK_MENU) < 0 ? 4 : 0);
+                        for (auto &shortcut : target->shortcuts)
+                            if (shortcut.key == message.wParam && shortcut.modifiers == modifiers)
+                            {
+                                if (!(message.lParam & (LPARAM(1) << 30)) && target->callback)
+                                    target->callback(target->user, shortcut.id, AG_SHORTCUT, 0);
+                                return IsWindow(p->hwnd) != FALSE;
+                            }
+                    }
+                }
+                if (library_window && message.message == WM_KEYDOWN &&
+                    (message.wParam == VK_RETURN || message.wParam == VK_ESCAPE))
+                {
+                    auto dialog = static_cast<Window *>(GetPropW(root, window_property));
+                    bool combo = SendMessageW(GetFocus(), CB_GETDROPPEDSTATE, 0, 0) != 0;
+                    if (dialog->dialog_owner && !combo && !(GetKeyState(VK_CONTROL) & 0x8000) &&
+                        !(GetKeyState(VK_MENU) & 0x8000))
+                    {
+                        auto focused = GetFocus();
+                        wchar_t class_name[32]{};
+                        GetClassNameW(focused, class_name, 32);
+                        const auto button_style = GetWindowLongPtrW(focused, GWL_STYLE) & BS_TYPEMASK;
+                        if (message.wParam == VK_RETURN && GetAncestor(focused, GA_ROOT) == root &&
+                            !_wcsicmp(class_name, L"Button") &&
+                            (button_style == BS_PUSHBUTTON || button_style == BS_DEFPUSHBUTTON))
+                            SendMessageW(focused, BM_CLICK, 0, 0);
+                        else
+                            dialog->event(message.wParam == VK_RETURN ? AG_DIALOG_ACCEPT : AG_DIALOG_CANCEL);
+                        return IsWindow(p->hwnd) != FALSE;
                     }
                 }
                 if (!library_window || !IsDialogMessageW(root, &message))
@@ -1810,7 +2010,8 @@ ag_result ag_window_close(ag_handle h)
         {
             auto p = get<Window>(h, Kind::Window);
             p->ui();
-            require(!ui_blocks_destroy(p), L"Defer close until UI callback returns", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!ui_blocks_destroy(p), L"Defer close until UI callback returns",
+                    HRESULT_FROM_WIN32(ERROR_BUSY));
             p->exiting = true;
             SendMessageW(p->hwnd, WM_CLOSE, 0, 0);
         });
@@ -1885,7 +2086,7 @@ ag_result ag_control_value_set(ag_handle h, double v)
         {
             auto p = get<Control>(h, Kind::Control);
             p->ui();
-            require(!p->callback_active(),L"Defer source value mutation",HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!p->callback_active(), L"Defer source value mutation", HRESULT_FROM_WIN32(ERROR_BUSY));
             require(p->type != AG_TRANSCRIPT, L"Use ag_transcript_set for transcripts");
             p->set_value(v);
         });
@@ -1910,7 +2111,7 @@ ag_result ag_control_text_set(ag_handle h, const wchar_t *s)
             auto p = get<Control>(h, Kind::Control);
             p->ui();
             require(s, L"Null text");
-            require(!p->callback_active(),L"Defer source text mutation",HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!p->callback_active(), L"Defer source text mutation", HRESULT_FROM_WIN32(ERROR_BUSY));
             require(p->type != AG_TRANSCRIPT, L"Use ag_transcript_set for literal formatted transcripts");
             if (p->extension && p->extension->field)
                 require(p->extension->valid(s), L"Text does not match configured field repertoire");
@@ -1966,17 +2167,19 @@ ag_result ag_tab_add(ag_handle h, const wchar_t *title, ag_handle *out)
 }
 ag_result ag_tab_equal_width(ag_handle h, uint32_t enabled)
 {
-    return api([&]
-    {
-        auto p = get<Control>(h, Kind::Control);
-        p->ui();
-        require(p->type == AG_TABS && enabled <= 1, L"Invalid equal-width tab option");
-        p->tab_equal_width = enabled != 0;
-        const auto style = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
-        SetWindowLongPtrW(p->hwnd, GWL_STYLE, enabled ? style | TCS_FIXEDWIDTH : style & ~LONG_PTR(TCS_FIXEDWIDTH));
-        p->page_layout();
-        InvalidateRect(p->hwnd, nullptr, TRUE);
-    });
+    return api(
+        [&]
+        {
+            auto p = get<Control>(h, Kind::Control);
+            p->ui();
+            require(p->type == AG_TABS && enabled <= 1, L"Invalid equal-width tab option");
+            p->tab_equal_width = enabled != 0;
+            const auto style = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
+            SetWindowLongPtrW(p->hwnd, GWL_STYLE,
+                              enabled ? style | TCS_FIXEDWIDTH : style & ~LONG_PTR(TCS_FIXEDWIDTH));
+            p->page_layout();
+            InvalidateRect(p->hwnd, nullptr, TRUE);
+        });
 }
 ag_result ag_status_submit(ag_handle h, const wchar_t *text, uint32_t state)
 {
@@ -2054,8 +2257,12 @@ ag_result ag_control_enabled(ag_handle h, uint32_t enabled)
     return api(
         [&]
         {
-            auto p = object(h);p->ui();require(!p->callback_active(),L"Defer source enable change",HRESULT_FROM_WIN32(ERROR_BUSY));
-            require((p->kind==Kind::Control||p->kind==Kind::UiSwatch||p->kind==Kind::UiList)&&IsWindow(p->hwnd),L"Handle is not an enableable control");
+            auto p = object(h);
+            p->ui();
+            require(!p->callback_active(), L"Defer source enable change", HRESULT_FROM_WIN32(ERROR_BUSY));
+            require((p->kind == Kind::Control || p->kind == Kind::UiSwatch || p->kind == Kind::UiList) &&
+                        IsWindow(p->hwnd),
+                    L"Handle is not an enableable control");
             EnableWindow(p->hwnd, enabled != 0);
         });
 }
@@ -2151,16 +2358,20 @@ ag_result ag_control_events(ag_handle h, uint32_t flags)
         {
             auto p = get<Control>(h, Kind::Control);
             p->ui();
-            require(!p->callback_active(),L"Defer source event rebinding",HRESULT_FROM_WIN32(ERROR_BUSY));
+            require(!p->callback_active(), L"Defer source event rebinding", HRESULT_FROM_WIN32(ERROR_BUSY));
             require(!(flags & ~1023u), L"Unknown native control event flags");
             require(!(flags & AG_CONTROL_NOTIFY_HOVER) || p->type == AG_BUTTON, L"Hover requires a button");
-            if (flags & AG_CONTROL_NOTIFY_HOVER) p->extra();
-            if (!(flags & AG_CONTROL_NOTIFY_HOVER) && p->extension) p->extension->hover_end();
+            if (flags & AG_CONTROL_NOTIFY_HOVER)
+                p->extra();
+            if (!(flags & AG_CONTROL_NOTIFY_HOVER) && p->extension)
+                p->extension->hover_end();
             require(!(flags & AG_CONTROL_NOTIFY_CHOICE_DECISION) || p->type == AG_CHOICE,
                     L"Choice decisions require a choice control");
-            if ((flags ^ p->event_flags) & AG_CONTROL_NOTIFY_CHOICE_DECISION) {
+            if ((flags ^ p->event_flags) & AG_CONTROL_NOTIFY_CHOICE_DECISION)
+            {
                 p->choice_mutation_check();
-                require(!p->dropdown_open(), L"Cannot change decision mode while open", HRESULT_FROM_WIN32(ERROR_BUSY));
+                require(!p->dropdown_open(), L"Cannot change decision mode while open",
+                        HRESULT_FROM_WIN32(ERROR_BUSY));
                 p->choice_decision.invalidate();
             }
             require(!(flags & AG_CONTROL_NOTIFY_TEXT) || p->type == AG_EDIT || p->type == AG_NUMERIC ||
@@ -2170,7 +2381,8 @@ ag_result ag_control_events(ag_handle h, uint32_t flags)
                     L"Dropdown notifications require a choice");
             require(!(flags & AG_CONTROL_NOTIFY_BUTTON_EDGES) || p->type == AG_BUTTON,
                     L"Button edges require a button");
-            if ((flags & (AG_CONTROL_NOTIFY_BUTTON_EDGES | AG_CONTROL_NOTIFY_HOVER)) || (p->extension&&p->extension->compact))
+            if ((flags & (AG_CONTROL_NOTIFY_BUTTON_EDGES | AG_CONTROL_NOTIFY_HOVER)) ||
+                (p->extension && p->extension->compact))
                 wincheck(SetPropW(p->hwnd, button_edges_property, p), L"Button edge identity failed");
             else
             {
@@ -2211,6 +2423,8 @@ ag_result ag_control_update_end(ag_handle h)
             auto p = get<Control>(h, Kind::Control);
             p->ui();
             p->end_update();
+            if (p->presentation)
+                p->appearance_layout();
         });
 }
 ag_result ag_choice_replace(ag_handle h, const wchar_t *const *items, uint32_t count, int32_t selected)
@@ -2621,7 +2835,8 @@ ag_result ag_tooltip_set(ag_handle h, const wchar_t *text)
             }
             else
                 SendMessageW(p->tooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
-            if(ui_tooltips_suppressed(p)||control_tooltip_suppressed(p))SendMessageW(p->tooltip,TTM_ACTIVATE,FALSE,0);
+            if (ui_tooltips_suppressed(p) || control_tooltip_suppressed(p))
+                SendMessageW(p->tooltip, TTM_ACTIVATE, FALSE, 0);
         });
 }
 ag_result ag_visible(ag_handle h, uint32_t visible)
@@ -2644,6 +2859,8 @@ ag_result ag_visible(ag_handle h, uint32_t visible)
                 const auto c = static_cast<Control *>(p);
                 if (c->value_label)
                     ShowWindow(c->value_label, visible ? SW_SHOW : SW_HIDE);
+                if (c->presentation)
+                    c->appearance_layout();
                 if (visible && !was_visible)
                     RedrawWindow(c->hwnd, nullptr, nullptr,
                                  RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
@@ -2698,27 +2915,29 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
             if (p->type == AG_BUTTON)
             {
                 style = (style & ~LONG_PTR(BS_TYPEMASK | BS_LEFT | BS_RIGHT | BS_CENTER)) |
-                        ((flags & (AG_STYLE_FLAT | AG_STYLE_FOLDOUT)) ? BS_OWNERDRAW : BS_PUSHBUTTON);
+                        ((p->presentation || (flags & (AG_STYLE_FLAT | AG_STYLE_FOLDOUT))) ? BS_OWNERDRAW
+                                                                                           : BS_PUSHBUTTON);
                 style |= flags & AG_STYLE_ALIGN_RIGHT    ? BS_RIGHT
                          : flags & AG_STYLE_ALIGN_CENTER ? BS_CENTER
                                                          : BS_LEFT;
             }
             else if (p->type == AG_LABEL || p->type == AG_INDICATOR)
-                style = (style & ~LONG_PTR(SS_TYPEMASK)) | (flags & AG_STYLE_ALIGN_RIGHT    ? SS_RIGHT
+                style = (style & ~LONG_PTR(SS_TYPEMASK)) | (p->presentation                 ? SS_OWNERDRAW
+                                                            : flags & AG_STYLE_ALIGN_RIGHT  ? SS_RIGHT
                                                             : flags & AG_STYLE_ALIGN_CENTER ? SS_CENTER
                                                                                             : SS_LEFT);
             else if (p->text_control())
             {
-                const bool segmented=p->extension&&p->extension->field&&p->extension->cells;
+                const bool segmented = p->extension && p->extension->field && p->extension->cells;
                 // A chrome-only change must not temporarily select the document
                 // or alter paragraph formatting (including during native input).
                 if (!segmented && ((flags ^ p->style_flags) & (AG_STYLE_ALIGN_CENTER | AG_STYLE_ALIGN_RIGHT)))
                     p->text_alignment(flags);
 
-                style =
-                    (style & ~LONG_PTR(ES_CENTER | ES_RIGHT)) | (!segmented && (flags & AG_STYLE_ALIGN_RIGHT)    ? ES_RIGHT
-                                                                 : !segmented && (flags & AG_STYLE_ALIGN_CENTER) ? ES_CENTER
-                                                                                                 : ES_LEFT);
+                style = (style & ~LONG_PTR(ES_CENTER | ES_RIGHT)) |
+                        (!segmented && (flags & AG_STYLE_ALIGN_RIGHT)    ? ES_RIGHT
+                         : !segmented && (flags & AG_STYLE_ALIGN_CENTER) ? ES_CENTER
+                                                                         : ES_LEFT);
             }
             else
                 require(flags == 0, L"Alignment is not supported for this control kind");
@@ -2733,14 +2952,15 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                 // policy. Only the non-client frame and scrollbar presentation change.
                 style &= ~LONG_PTR(WS_BORDER | WS_HSCROLL | WS_VSCROLL);
                 if (!console)
-                    style |= p->type == AG_STATUS           ? WS_HSCROLL | WS_VSCROLL
+                    style |= p->type == AG_STATUS ? WS_HSCROLL | WS_VSCROLL
                              : p->type == AG_MULTILINE_EDIT || p->type == AG_TRANSCRIPT ? WS_VSCROLL
-                                                           : 0;
+                                                                                        : 0;
             }
             SetWindowLongPtrW(p->hwnd, GWL_STYLE, style);
             SetWindowPos(p->hwnd, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            if(p->extension&&p->extension->field&&p->extension->cells)p->extension->format_field();
+            if (p->extension && p->extension->field && p->extension->cells)
+                p->extension->format_field();
             if (console_changed)
             {
                 const bool console = (flags & AG_STYLE_TEXT_CONSOLE) != 0;
@@ -2749,6 +2969,11 @@ ag_result ag_control_style(ag_handle h, uint32_t flags)
                              !console && (p->type == AG_STATUS || p->type == AG_MULTILINE_EDIT ||
                                           p->type == AG_TRANSCRIPT));
                 SendMessageW(p->hwnd, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll_position));
+            }
+            if (p->presentation)
+            {
+                if (p->text_control())
+                    p->appearance_text_layout();
             }
             InvalidateRect(p->hwnd, nullptr, TRUE);
         });
@@ -2890,21 +3115,64 @@ ag_result ag_window_client_size(ag_handle h, uint32_t width, uint32_t height)
 }
 #include "window_additions.inc"
 
-ag_result ag_window_shortcut(ag_handle h,uint32_t key,uint32_t modifiers,uint32_t id){return api([&]{auto w=get<Window>(h,Kind::Window);w->ui();require(key>0&&key<=255&&(modifiers&~uint32_t(7|AG_SHORTCUT_REPEAT))==0,L"Invalid shortcut");auto i=std::find_if(w->shortcuts.begin(),w->shortcuts.end(),[&](auto &v){return v.key==key&&(v.modifiers&7)==(modifiers&7);});if(i!=w->shortcuts.end()){if(!id)w->shortcuts.erase(i);else {i->id=id;i->modifiers=modifiers;}}else if(id){require(w->shortcuts.size()<32,L"Shortcut limit exceeded");w->shortcuts.push_back({key,modifiers,id});}});}
+ag_result ag_window_shortcut(ag_handle h, uint32_t key, uint32_t modifiers, uint32_t id)
+{
+    return api(
+        [&]
+        {
+            auto w = get<Window>(h, Kind::Window);
+            w->ui();
+            require(key > 0 && key <= 255 && (modifiers & ~uint32_t(7 | AG_SHORTCUT_REPEAT)) == 0,
+                    L"Invalid shortcut");
+            auto i = std::find_if(w->shortcuts.begin(), w->shortcuts.end(), [&](auto &v)
+                                  { return v.key == key && (v.modifiers & 7) == (modifiers & 7); });
+            if (i != w->shortcuts.end())
+            {
+                if (!id)
+                    w->shortcuts.erase(i);
+                else
+                {
+                    i->id = id;
+                    i->modifiers = modifiers;
+                }
+            }
+            else if (id)
+            {
+                require(w->shortcuts.size() < 32, L"Shortcut limit exceeded");
+                w->shortcuts.push_back({key, modifiers, id});
+            }
+        });
+}
 
-ag_result ag_ui_modeless_create(ag_handle h,const wchar_t *title,uint32_t width,uint32_t height,
-                               ag_event_fn callback,void *user,ag_handle *out){
-    return api([&]{
-        output(out);auto owner=get<Window>(h,Kind::Window);owner->ui();
-        require(IsWindow(owner->hwnd)&&width>0&&height>0&&width<=INT_MAX&&height<=INT_MAX,L"Invalid modeless owner/size");
-        ag_handle created{};check(ag_window_create(owner->context,title,int32_t(width),int32_t(height),callback,user,&created),L"Modeless creation failed");
-        auto child=static_cast<Window*>(created);
-        child->dialog_owner=owner->hwnd;child->modeless=true;
-        SetLastError(0);
-        const auto previous=SetWindowLongPtrW(child->hwnd,GWLP_HWNDPARENT,reinterpret_cast<LONG_PTR>(owner->hwnd));
-        if(!previous&&GetLastError()) { auto failure=HRESULT_FROM_WIN32(GetLastError());delete child;check(failure,L"Modeless owner association failed"); }
-        auto style=GetWindowLongPtrW(child->hwnd,GWL_EXSTYLE);
-        SetWindowLongPtrW(child->hwnd,GWL_EXSTYLE,style|WS_EX_TOOLWINDOW);
-        *out=child;
-    });
+ag_result ag_ui_modeless_create(ag_handle h, const wchar_t *title, uint32_t width, uint32_t height,
+                                ag_event_fn callback, void *user, ag_handle *out)
+{
+    return api(
+        [&]
+        {
+            output(out);
+            auto owner = get<Window>(h, Kind::Window);
+            owner->ui();
+            require(IsWindow(owner->hwnd) && width > 0 && height > 0 && width <= INT_MAX && height <= INT_MAX,
+                    L"Invalid modeless owner/size");
+            ag_handle created{};
+            check(ag_window_create(owner->context, title, int32_t(width), int32_t(height), callback, user,
+                                   &created),
+                  L"Modeless creation failed");
+            auto child = static_cast<Window *>(created);
+            child->dialog_owner = owner->hwnd;
+            child->modeless = true;
+            SetLastError(0);
+            const auto previous =
+                SetWindowLongPtrW(child->hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner->hwnd));
+            if (!previous && GetLastError())
+            {
+                auto failure = HRESULT_FROM_WIN32(GetLastError());
+                delete child;
+                check(failure, L"Modeless owner association failed");
+            }
+            auto style = GetWindowLongPtrW(child->hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(child->hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW);
+            *out = child;
+        });
 }
