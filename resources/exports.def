@@ -214,3 +214,4 @@ EXPORTS
     ag_ui_slider_labels_set @211
     ag_ui_popup_bind_ex @212
     ag_bounds_set_many @213
+    ag_canvas_submit_split_discs @214

@@ -43,7 +43,7 @@ void save_bitmap(Context *c, const wchar_t *file, IWICBitmapSource *bitmap, floa
     check(encoder->Commit(), L"Readback commit failed");
 }
 void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, uint32_t pn,
-                       uint32_t path_count)
+                       uint32_t path_count, uint32_t disc_count, bool allow_discs)
 {
     require(n <= 65536 && pn <= 1048576 && (!n || cmds) && (!pn || points),
             L"Invalid or oversized drawing snapshot");
@@ -53,13 +53,16 @@ void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, 
     for (uint32_t i = 0; i < n; ++i)
     {
         auto &c = cmds[i];
-        require(c.kind >= AG_LINE && c.kind <= AG_PATH && finite(c.rect.left) && finite(c.rect.right) &&
-                    finite(c.rect.top) && finite(c.rect.bottom) && finite(c.width) && c.width >= 0 &&
-                    finite(c.font_size) && c.font_size >= 0 && finite(c.color.r) && finite(c.color.g) &&
-                    finite(c.color.b) && finite(c.color.a),
+        require(c.kind >= AG_LINE && c.kind <= uint32_t(allow_discs ? AG_SPLIT_DISCS : AG_PATH) &&
+                    finite(c.rect.left) && finite(c.rect.right) && finite(c.rect.top) &&
+                    finite(c.rect.bottom) && finite(c.width) && c.width >= 0 && finite(c.font_size) &&
+                    c.font_size >= 0 && finite(c.color.r) && finite(c.color.g) && finite(c.color.b) &&
+                    finite(c.color.a),
                 L"Invalid drawing command");
         require(c.kind == AG_PATH ? (c.first_point < path_count && c.point_count == 0)
-                                  : (c.first_point <= pn && c.point_count <= pn - c.first_point),
+                : c.kind == AG_SPLIT_DISCS
+                    ? (c.first_point <= disc_count && c.point_count <= disc_count - c.first_point)
+                    : (c.first_point <= pn && c.point_count <= pn - c.first_point),
                 L"Drawing point range exceeds snapshot");
         if (c.kind == AG_TEXT || c.kind == AG_IMAGE || c.kind == AG_SEGMENTS)
             require(wmemchr(c.text, 0, 256), L"Unterminated drawing string");
@@ -73,6 +76,19 @@ void validate_snapshot(const ag_draw *cmds, uint32_t n, const ag_point *points, 
     }
     require(clips == 0, L"Unbalanced drawing clips");
 }
+namespace
+{
+uint32_t disc_pixel(ag_color c)
+{
+    const auto alpha = uint32_t(std::lround(std::clamp(c.a, 0.f, 1.f) * 255));
+    const auto channel = [alpha](float v) { return uint32_t(std::lround(std::clamp(v, 0.f, 1.f) * alpha)); };
+    return channel(c.b) | (channel(c.g) << 8) | (channel(c.r) << 16) | (alpha << 24);
+}
+bool same_disc_color(ag_color a, ag_color b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+} // namespace
 void Painter::prepare(ID2D1RenderTarget *target, const Snapshot &s)
 {
     if (owner != target)
@@ -84,6 +100,41 @@ void Painter::prepare(ID2D1RenderTarget *target, const Snapshot &s)
     paths.clear();
     paths.resize(s.commands.size());
     ++generation;
+    disc_draws.clear();
+    disc_draws.resize(s.discs.size());
+    for (size_t i = 0; i < s.discs.size(); ++i)
+    {
+        const auto &disc = s.discs[i];
+        auto &draw = disc_draws[i];
+        if (disc.radius == 0 || (disc.side_a.a <= 0 && disc.side_b.a <= 0))
+            continue;
+        draw.solid = same_disc_color(disc.side_a, disc.side_b);
+        if (draw.solid)
+            continue;
+        draw.normal = {-std::sin(disc.split_angle), std::cos(disc.split_angle)};
+        // B is the negative half-plane, A the positive one. Filtering these
+        // premultiplied texels supplies complementary weights without a seam.
+        const uint32_t pixels[]{disc_pixel(disc.side_b), disc_pixel(disc.side_a)};
+        const uint64_t key = uint64_t(pixels[0]) | (uint64_t(pixels[1]) << 32);
+        auto found = disc_materials.find(key);
+        if (found == disc_materials.end())
+        {
+            ComPtr<ID2D1Bitmap> bitmap;
+            auto properties = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+            check(target->CreateBitmap(D2D1::SizeU(2, 1), pixels, sizeof(pixels), properties, &bitmap),
+                  L"Split-disc colour bitmap failed");
+            ComPtr<ID2D1BitmapBrush> material;
+            auto brush_properties = D2D1::BitmapBrushProperties(
+                D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            check(target->CreateBitmapBrush(bitmap.Get(), brush_properties, &material),
+                  L"Split-disc brush failed");
+            found =
+                disc_materials.emplace(key, Cached<ID2D1BitmapBrush>{std::move(material), generation}).first;
+        }
+        found->second.generation = generation;
+        draw.material = found->second.value.Get();
+    }
     for (size_t i = 0; i < s.commands.size(); ++i)
     {
         auto &c = s.commands[i];
@@ -138,10 +189,13 @@ void Painter::prepare(ID2D1RenderTarget *target, const Snapshot &s)
     // linear in cache size, unlike scanning all commands once per cached image.
     std::erase_if(images, [&](auto &entry) { return entry.second.generation != generation; });
     std::erase_if(formats, [&](auto &entry) { return entry.second.generation != generation; });
+    std::erase_if(disc_materials, [&](auto &entry) { return entry.second.generation != generation; });
 }
 void Painter::draw(ID2D1RenderTarget *target, const Snapshot &s)
 {
-    target->SetTransform(root);
+    auto transform = root;
+    target->SetTransform(transform);
+    float dpi_x{}, dpi_y{};
     for (size_t i = 0; i < s.commands.size(); ++i)
     {
         auto &c = s.commands[i];
@@ -150,6 +204,48 @@ void Painter::draw(ID2D1RenderTarget *target, const Snapshot &s)
         float width = c.width > 0 ? c.width : 1;
         switch (c.kind)
         {
+        case AG_SPLIT_DISCS:
+        {
+            if (!c.point_count)
+                break;
+            if (dpi_x == 0)
+                target->GetDpi(&dpi_x, &dpi_y);
+            // Physical inverse-transpose converts a local plane distance to a
+            // one-pixel AA width, including export scale, shear and target DPI.
+            const double a = transform._11 * dpi_x / 96., b = transform._21 * dpi_x / 96.,
+                         cc = transform._12 * dpi_y / 96., d = transform._22 * dpi_y / 96.;
+            const double determinant = a * d - b * cc;
+            if (determinant == 0)
+                break; // A collapsed transform has no filled circle area.
+            for (uint32_t j = 0; j < c.point_count; ++j)
+            {
+                const auto index = c.first_point + j;
+                const auto &disc = s.discs[index];
+                const auto &draw = disc_draws[index];
+                if (!draw.material && !draw.solid)
+                    continue;
+                const auto ellipse = D2D1::Ellipse({disc.centre.x, disc.centre.y}, disc.radius, disc.radius);
+                if (draw.solid)
+                {
+                    brush->SetColor(color(disc.side_a));
+                    target->FillEllipse(ellipse, brush.Get());
+                    continue;
+                }
+                const auto normal = draw.normal;
+                const float length = float(std::hypot((d * normal.x - cc * normal.y) / determinant,
+                                                      (a * normal.y - b * normal.x) / determinant));
+                if (!(length > 0) || !std::isfinite(length))
+                    continue;
+                const D2D1_POINT_2F tangent{normal.y, -normal.x};
+                // Texel centres .5 and1.5 straddle bitmap x=1 at the diameter.
+                draw.material->SetTransform(
+                    D2D1::Matrix3x2F(normal.x * length, normal.y * length, tangent.x, tangent.y,
+                                     disc.centre.x - normal.x * length - tangent.x * .5f,
+                                     disc.centre.y - normal.y * length - tangent.y * .5f));
+                target->FillEllipse(ellipse, draw.material);
+            }
+            break;
+        }
         case AG_PATH:
         {
             auto &p = s.retained_paths[c.first_point];
@@ -203,9 +299,10 @@ void Painter::draw(ID2D1RenderTarget *target, const Snapshot &s)
             target->PopAxisAlignedClip();
             break;
         case AG_TRANSFORM:
-            target->SetTransform(D2D1::Matrix3x2F(c.matrix[0], c.matrix[1], c.matrix[2], c.matrix[3],
-                                                  c.matrix[4], c.matrix[5]) *
-                                 root);
+            transform = D2D1::Matrix3x2F(c.matrix[0], c.matrix[1], c.matrix[2], c.matrix[3], c.matrix[4],
+                                         c.matrix[5]) *
+                        root;
+            target->SetTransform(transform);
             break;
         case AG_IMAGE:
             target->DrawBitmap(images.at(c.text).value.Get(), r, std::clamp(c.color.a, 0.f, 1.f));
@@ -727,15 +824,28 @@ ag_result ag_path_create(ag_handle h, const ag_path_command *commands, uint32_t 
 namespace ag
 {
 Snapshot copy_snapshot(Context *ctx, const ag_draw *cmds, uint32_t n, const ag_point *points, uint32_t pn,
-                       const ag_path_draw *paths, uint32_t path_count)
+                       const ag_path_draw *paths, uint32_t path_count, const ag_split_disc *discs,
+                       uint32_t disc_count, bool allow_discs)
 {
     require(path_count <= 65536 && (!path_count || paths), L"Invalid path draw count");
-    validate_snapshot(cmds, n, points, pn, path_count);
+    require(disc_count <= 65536 && (!disc_count || discs), L"Invalid split-disc count");
+    validate_snapshot(cmds, n, points, pn, path_count, disc_count, allow_discs);
+    for (uint32_t i = 0; i < disc_count; ++i)
+    {
+        const auto &disc = discs[i];
+        require(finite(disc.centre.x) && finite(disc.centre.y) && finite(disc.radius) && disc.radius >= 0 &&
+                    finite(disc.split_angle),
+                L"Invalid split-disc geometry");
+        for (auto c : {disc.side_a, disc.side_b})
+            require(finite(c.r) && finite(c.g) && finite(c.b) && finite(c.a), L"Invalid split-disc colour");
+    }
     Snapshot next;
     if (n)
         next.commands.assign(cmds, cmds + n);
     if (pn)
         next.points.assign(points, points + pn);
+    if (disc_count)
+        next.discs.assign(discs, discs + disc_count);
     next.retained_paths.reserve(path_count);
     for (uint32_t i = 0; i < path_count; ++i)
     {
@@ -775,6 +885,23 @@ ag_result ag_canvas_submit_paths(ag_handle h, const ag_draw *cmds, uint32_t n, c
             auto p = get<Canvas>(h, Kind::Canvas);
             p->ui();
             auto next = copy_snapshot(p->context, cmds, n, points, pn, paths, path_count);
+            std::lock_guard lock(p->mutex);
+            p->pending = std::move(next);
+            p->updated = true;
+            p->schedule_locked();
+        });
+}
+ag_result ag_canvas_submit_split_discs(ag_handle h, const ag_draw *cmds, uint32_t n, const ag_point *points,
+                                       uint32_t pn, const ag_path_draw *paths, uint32_t path_count,
+                                       const ag_split_disc *discs, uint32_t disc_count)
+{
+    return api(
+        [&]
+        {
+            auto p = get<Canvas>(h, Kind::Canvas);
+            p->ui();
+            auto next =
+                copy_snapshot(p->context, cmds, n, points, pn, paths, path_count, discs, disc_count, true);
             std::lock_guard lock(p->mutex);
             p->pending = std::move(next);
             p->updated = true;
@@ -866,6 +993,7 @@ ag_result ag_canvas_submit(ag_handle h, const ag_draw *cmds, uint32_t n, const a
             // A failed second allocation must not publish a mixture of snapshots.
             p->updated = false;
             p->pending.retained_paths.clear();
+            p->pending.discs.clear();
             if (n)
                 p->pending.commands.assign(cmds, cmds + n);
             else

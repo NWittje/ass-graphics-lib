@@ -71,7 +71,8 @@ extern "C"
         AG_TRANSFORM,
         AG_IMAGE,
         AG_SEGMENTS,
-        AG_PATH
+        AG_PATH,
+        AG_SPLIT_DISCS
     };
     /* rect is DIP coordinates; LINE uses (left,top)->(right,bottom).
        points index the submission's point array. TRANSFORM uses matrix[6].
@@ -104,6 +105,24 @@ extern "C"
     AG_API ag_result ag_canvas_submit_paths(ag_handle canvas, const ag_draw *commands,
             uint32_t count, const ag_point *points, uint32_t point_count,
             const ag_path_draw *paths, uint32_t path_count);
+    /* Local DIPs and clockwise radians along the diameter from +X. Side A is
+       dot(p-centre,(-sin(angle),cos(angle))) >= 0. Straight RGBA; alpha zero
+       preserves destination. One outer ellipse coverage, complementary internal
+       AA and premultiplied composition. Radius zero is empty. */
+    typedef struct ag_split_disc
+    {
+        ag_point centre;
+        float radius, split_angle;
+        ag_color side_a, side_b;
+    } ag_split_disc;
+    /* UI-thread complete snapshot. AG_SPLIT_DISCS first_point/point_count index
+       discs; transforms/clips/order are shared with all other commands. Copies
+       all arrays and retains paths. At most 65536 discs; existing command/point/
+       path limits unchanged. Legacy submit entry points reject the new kind. */
+    AG_API ag_result ag_canvas_submit_split_discs(ag_handle canvas, const ag_draw *commands, uint32_t count,
+                                                  const ag_point *points, uint32_t point_count,
+                                                  const ag_path_draw *paths, uint32_t path_count,
+                                                  const ag_split_disc *discs, uint32_t disc_count);
     enum ag_control_kind
     {
         AG_LABEL = 1,

@@ -415,11 +415,13 @@ struct Snapshot
     std::vector<ag_draw> commands;
     std::vector<ag_point> points;
     std::vector<PathDraw> retained_paths;
+    std::vector<ag_split_disc> discs;
 };
 bool context_request(Object *, LPARAM);
 Snapshot copy_snapshot(Context *, const ag_draw *, uint32_t, const ag_point *, uint32_t, const ag_path_draw *,
-                       uint32_t);
-void validate_snapshot(const ag_draw *, uint32_t, const ag_point *, uint32_t, uint32_t path_count = 0);
+                       uint32_t, const ag_split_disc * = nullptr, uint32_t = 0, bool = false);
+void validate_snapshot(const ag_draw *, uint32_t, const ag_point *, uint32_t, uint32_t path_count = 0,
+                       uint32_t disc_count = 0, bool allow_discs = false);
 void save_pixels(Context *, const wchar_t *, UINT, UINT, UINT, const BYTE *, float);
 void save_bitmap(Context *, const wchar_t *, IWICBitmapSource *, float);
 // WM_SETREDRAW(TRUE) adds WS_VISIBLE. Restore only suppression that we own;
@@ -467,6 +469,14 @@ struct Painter
     std::map<uint64_t, Cached<IDWriteTextFormat>> formats;
     std::map<std::wstring, Cached<ID2D1Bitmap>> images;
     std::vector<ComPtr<ID2D1PathGeometry>> paths;
+    struct DiscDraw
+    {
+        ID2D1BitmapBrush *material{}; // Owned by disc_materials for this adoption.
+        D2D1_POINT_2F normal{};
+        bool solid{};
+    };
+    std::map<uint64_t, Cached<ID2D1BitmapBrush>> disc_materials;
+    std::vector<DiscDraw> disc_draws;
     explicit Painter(Context *c) : context(c) {}
     void reset()
     {
@@ -475,6 +485,8 @@ struct Painter
         images.clear();
         formats.clear();
         paths.clear();
+        disc_draws.clear();
+        disc_materials.clear();
     }
     void prepare(ID2D1RenderTarget *, const Snapshot &);
     void draw(ID2D1RenderTarget *, const Snapshot &);

@@ -1,6 +1,6 @@
 # ASS Graphics
 
-Windows x64 graphics/UI library, C++20, version 1.24.2 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
+Windows x64 graphics/UI library, C++20, version 1.25.0 / C ABI 1. Build one native runtime DLL containing the UI/rendering modules, compiled shaders and static C/C++ runtime. B612 Regular/Bold is an external dependency. Optional .NET 10 Windows/WinForms bindings use the same native renderer.
 
 Version 1.21 adds lifetime-bound worker wake tokens, owned modeless windows and accessible ID-bound row lists through `ass_graphics/ui.h` and `ui.hpp`. Only wake signalling runs on workers; window/list operations use the creating UI thread. Version 1.22 adds opt-in anchored transient selectors/command menus, native segmented or custom ASCII fields, colour swatches, compact transactional percent sliders, mouse-only button hover, and heading/muted/icon roles. Existing controls retain their default behaviour. The UI additions currently have native C/C++ wrappers; existing managed bindings remain compatible.
 
@@ -256,3 +256,10 @@ resets for width-only ordinary single-line edits, and gives styled sliders one
 native layout owner with geometry-dependent endpoint probing. Public interfaces
 and native input/accessibility stay unchanged. These reduce repeated native work;
 they do not make a multi-HWND resize an atomic displayed frame.
+
+Version 1.25.0 adds C/C++ Canvas split-disc batches in the same complete snapshot
+as ordinary commands, points and cached paths. Each record supplies local centre,
+radius, clockwise diameter angle and two straight RGBA colours; side A is local
++Y after rotation. Either side may be transparent. One ellipse fill applies outer
+coverage once, with complementary premultiplied internal antialiasing. Existing
+submission semantics and public structure layouts remain ABI1.

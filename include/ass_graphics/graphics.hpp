@@ -398,6 +398,13 @@ class Canvas : public Surface
         check(ag_canvas_submit_paths(handle(), commands.data(), uint32_t(commands.size()), points.data(),
                                      uint32_t(points.size()), paths.data(), uint32_t(paths.size())));
     }
+    void submit_split_discs(std::span<const ag_draw> commands, std::span<const ag_split_disc> discs,
+                            std::span<const ag_path_draw> paths = {}, std::span<const ag_point> points = {})
+    {
+        check(ag_canvas_submit_split_discs(handle(), commands.data(), uint32_t(commands.size()),
+                                           points.data(), uint32_t(points.size()), paths.data(),
+                                           uint32_t(paths.size()), discs.data(), uint32_t(discs.size())));
+    }
     void png(const wchar_t *file, uint32_t w, uint32_t h, float dpi = 96)
     {
         check(ag_canvas_export_png(handle(), file, w, h, dpi));
