@@ -230,6 +230,10 @@ struct UiPresentation
     UINT font_dpi{};
     Object *owner{};
     uint32_t control_kind{};
+    // Physical client coordinates from silent native setup, never paint-time probing.
+    ag_point slider_first{}, slider_last{};
+    std::array<ag_point, 5> slider_stops{};
+    bool slider_geometry{}, slider_layout{};
     bool hot{}, expanded{}, formatting{}, composing{}, literal_mode{};
     ~UiPresentation();
 };

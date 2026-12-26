@@ -282,18 +282,94 @@ void Control::appearance_layout()
     auto &a = n.profile;
     const auto d = dpi(hwnd);
     const float s = d / 96.f;
+    if (n.slider_layout)
+        return;
+    n.slider_layout = true;
+    struct Reset
+    {
+        bool &value;
+        ~Reset()
+        {
+            value = false;
+        }
+    } reset{n.slider_layout};
+    // Same-generation drag refresh exits before layout. Other captured redraws
+    // must not query by changing native position or resize the active trackbar.
+    if (GetCapture() != hwnd)
+    {
+        auto base = pixels(layout_bounds, dpi(parent));
+        const int scroll_offset = panel_scroll_offset(parent);
+        OffsetRect(&base, 0, -scroll_offset);
+        auto area = native_layout_rect(base);
+        RedrawGuard redraw(hwnd);
+        const auto old_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const auto position = SendMessageW(hwnd, TBM_GETPOS, 0, 0);
+        struct Restore
+        {
+            HWND h;
+            LONG_PTR style;
+            LRESULT position;
+            ~Restore()
+            {
+                SendMessageW(h, TBM_SETPOS, TRUE, position);
+                if (style & TBS_NOTHUMB)
+                    SetWindowLongPtrW(h, GWL_STYLE, style);
+            }
+        } restore{hwnd, old_style, position};
+        if (old_style & TBS_NOTHUMB)
+            SetWindowLongPtrW(hwnd, GWL_STYLE, old_style & ~LONG_PTR(TBS_NOTHUMB));
+        const auto low = SendMessageW(hwnd, TBM_GETRANGEMIN, 0, 0),
+                   high = SendMessageW(hwnd, TBM_GETRANGEMAX, 0, 0);
+        auto probe = [&](LRESULT value)
+        {
+            SendMessageW(hwnd, TBM_SETPOS, TRUE, value);
+            RECT thumb{};
+            SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
+            return ag_point{(thumb.left + thumb.right) * .5f, (thumb.top + thumb.bottom) * .5f};
+        };
+        auto first = probe(low);
+        const int available = area.bottom - area.top;
+        const int body = std::clamp(int(std::ceil(first.y * 2)), 1, std::max(1, available));
+        auto place = [&](float axis)
+        {
+            const int top = area.top + int(std::lround(available * .5f - axis));
+            RECT current{};
+            GetWindowRect(hwnd, &current);
+            MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&current), 2);
+            RECT wanted{area.left, top, area.right, top + body};
+            if (!EqualRect(&current, &wanted))
+                MoveWindow(hwnd, wanted.left, wanted.top, wanted.right - wanted.left,
+                           wanted.bottom - wanted.top, TRUE);
+        };
+        place(first.y);
+        first = probe(low);
+        place(first.y);
+        n.slider_first = probe(low);
+        n.slider_last = probe(high);
+        for (uint32_t i = 0; i < 5; ++i)
+        {
+            const double fraction =
+                n.label_count == 5 && maximum > minimum
+                    ? std::clamp((n.label_values[i] - minimum) / (maximum - minimum), 0.0, 1.0)
+                    : i / 4.;
+            n.slider_stops[i] = probe(low + LRESULT(std::llround((high - low) * fraction)));
+        }
+        n.slider_geometry = true;
+    }
     RECT r{};
     GetWindowRect(hwnd, &r);
     MapWindowPoints(nullptr, parent, reinterpret_cast<POINT *>(&r), 2);
-    RECT channel{};
-    SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
-    const int center = (channel.top + channel.bottom) / 2;
+    auto group = pixels(layout_bounds, dpi(parent));
+    OffsetRect(&group, 0, -panel_scroll_offset(parent));
+    const int stop_height =
+        (n.style.flags & AG_UI_AP_SLIDER_STOPS) ? int(std::lround(a.slider_stop_height * s)) : 0;
+    const int area_bottom = group.bottom - stop_height;
     const bool visible = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
     SetWindowLongPtrW(value_label, GWL_STYLE,
                       (GetWindowLongPtrW(value_label, GWL_STYLE) & ~LONG_PTR(SS_TYPEMASK)) | SS_OWNERDRAW);
     const auto value_width = int(std::lround(a.slider_value_width * s));
-    MoveWindow(value_label, r.right + int(std::lround(a.slider_value_gap * s)), r.top, value_width,
-               r.bottom - r.top, TRUE);
+    MoveWindow(value_label, r.right + int(std::lround(a.slider_value_gap * s)), group.top, value_width,
+               area_bottom - group.top, TRUE);
     SendMessageW(value_label, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_VALUE).font),
                  TRUE);
     ShowWindow(value_label, visible && (n.style.flags & AG_UI_AP_SLIDER_VALUE) ? SW_SHOWNA : SW_HIDE);
@@ -327,20 +403,15 @@ void Control::appearance_layout()
                 SetWindowTextW(h, n.labels[i].c_str());
                 SendMessageW(h, WM_SETFONT,
                              reinterpret_cast<WPARAM>(ui_font(this, AG_UI_FONT_SECONDARY).font), TRUE);
-                const auto fraction =
-                    maximum > minimum
-                        ? std::clamp((n.label_values[i] - minimum) / (maximum - minimum), 0.0, 1.0)
-                        : 0.;
-                const int x =
-                    r.left + channel.left + int(std::lround((channel.right - channel.left) * fraction));
+                const int x = r.left + int(std::lround(n.slider_stops[i].x));
                 const int half =
                     int(std::ceil(ui_text_width(this, n.labels[i], AG_UI_FONT_SECONDARY) * s / 2)) + 2;
-                MoveWindow(h, x - half, r.bottom, 2 * half, int(std::lround(a.slider_stop_height * s)), TRUE);
+                MoveWindow(h, x - half, area_bottom, 2 * half, int(std::lround(a.slider_stop_height * s)),
+                           TRUE);
             }
             ShowWindow(h, visible && show ? SW_SHOWNA : SW_HIDE);
         }
     }
-    (void)center;
 }
 void Control::appearance_changed()
 {
@@ -453,24 +524,18 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
     const bool focus = (item.itemState & ODS_FOCUS) || GetFocus() == hwnd;
     if (type == AG_SLIDER)
     {
-        RECT channel{}, thumb{};
-        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
+        RECT thumb{};
         SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, reinterpret_cast<LPARAM>(&thumb));
         UiPaintSession draw(this, item.hDC, box);
         draw.fill(box, colors.background);
-        const LONG y = (channel.top + channel.bottom) / 2;
-        POINT left{channel.left, y}, right{channel.right, y};
+        const LONG y = LONG(std::lround(n.slider_first.y));
+        POINT left{LONG(std::lround(n.slider_first.x)), y}, right{LONG(std::lround(n.slider_last.x)), y};
         draw.line(left, right, a.track, a.slider_track);
         if (n.style.flags & AG_UI_AP_SLIDER_STOPS)
         {
             for (uint32_t i = 0; i < 5; ++i)
             {
-                const auto fraction =
-                    n.label_count == 5 && maximum > minimum
-                        ? std::clamp((n.label_values[i] - minimum) / (maximum - minimum), 0.0, 1.0)
-                        : i / 4.;
-                const LONG x = channel.left + LONG(std::lround((channel.right - channel.left) * fraction)),
-                           radius = LONG(std::lround(3 * s));
+                const LONG x = LONG(std::lround(n.slider_stops[i].x)), radius = LONG(std::lround(3 * s));
                 draw.circle({x - radius, y - radius, x + radius, y + radius}, a.progress, a.progress, 0);
             }
         }
@@ -479,11 +544,11 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
         if (!imported)
         {
             draw.line(left, {x, y}, IsWindowEnabled(hwnd) ? a.progress : a.disabled_text, a.slider_track);
-            const LONG radius =
-                std::max(2L, std::min(thumb.right - thumb.left, thumb.bottom - thumb.top) / 2);
+            const float stroke = focus ? 2.5f : 2.f;
+            const LONG radius = std::max(1L, LONG(std::lround((16 - stroke) * s * .5f)));
             draw.circle({x - radius, y - radius, x + radius, y + radius},
                         IsWindowEnabled(hwnd) ? a.thumb : a.disabled,
-                        IsWindowEnabled(hwnd) ? a.thumb_border : a.disabled_text, focus ? 2.5f : 2.f);
+                        IsWindowEnabled(hwnd) ? a.thumb_border : a.disabled_text, stroke);
         }
         draw.finish();
         return true;
@@ -498,6 +563,7 @@ bool Control::appearance_draw_item(const DRAWITEMSTRUCT &item)
         RECT check{box.left, box.top + (box.bottom - box.top - check_extent) / 2, box.left + check_extent,
                    box.top + (box.bottom - box.top + check_extent) / 2};
         auto c = colors;
+        c.background = IsWindowEnabled(hwnd) ? a.surface : a.disabled;
         const bool on = SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (on)
         {
@@ -610,18 +676,24 @@ void Control::appearance_metrics(const wchar_t *text, float width, ag_ui_metrics
         const int off = panel_scroll_offset(parent);
         const float x = (r.left - base.left) / s, y = (r.top - base.top + off) / s;
         m.control = {x, y, x + (r.right - r.left) / s, y + (r.bottom - r.top) / s};
-        RECT channel{};
-        SendMessageW(hwnd, TBM_GETCHANNELRECT, 0, reinterpret_cast<LPARAM>(&channel));
-        m.channel = {x + channel.left / s, y + channel.top / s, x + channel.right / s,
-                     y + channel.bottom / s};
+        const float half = n.profile.slider_track * .5f;
+        m.channel = {x + n.slider_first.x / s, y + n.slider_first.y / s - half, x + n.slider_last.x / s,
+                     y + n.slider_last.y / s + half};
         m.value_reserve = (n.style.flags & AG_UI_AP_SLIDER_VALUE)
                               ? n.profile.slider_value_width + n.profile.slider_value_gap
                               : 0;
-        m.value = {m.control.right + n.profile.slider_value_gap, 0, m.control.right + m.value_reserve,
-                   m.control.bottom};
+        m.value =
+            (n.style.flags & AG_UI_AP_SLIDER_VALUE)
+                ? ag_rect{m.control.right + n.profile.slider_value_gap, 0, m.control.right + m.value_reserve,
+                          (layout_bounds.bottom - layout_bounds.top) -
+                              ((n.style.flags & AG_UI_AP_SLIDER_STOPS) ? n.profile.slider_stop_height : 0)}
+                : ag_rect{};
         m.content = m.channel;
         m.font = ui_font(this, AG_UI_FONT_VALUE).metrics;
-        m.baseline = (m.control.top + m.control.bottom - m.font.line_height) / 2 + m.font.ascent;
+        const float group_height =
+            (layout_bounds.bottom - layout_bounds.top) -
+            ((n.style.flags & AG_UI_AP_SLIDER_STOPS) ? n.profile.slider_stop_height : 0);
+        m.baseline = (group_height - m.font.line_height) / 2 + m.font.ascent;
         m.minimum = {64 + m.value_reserve,
                      std::max({32.f, n.profile.slider_thumb + 4, m.font.line_height + 4}) +
                          ((n.style.flags & AG_UI_AP_SLIDER_STOPS) ? n.profile.slider_stop_height : 0)};
@@ -788,7 +860,7 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     }
     if (m == WM_SIZE)
     {
-        if (extension && extension->transaction)
+        if (extension && extension->transaction && !n.slider_layout)
             extension->cancel();
         result = DefSubclassProc(hwnd, m, w, l);
         appearance_text_layout();
@@ -812,6 +884,57 @@ bool Control::appearance_message(UINT m, WPARAM w, LPARAM l, LRESULT &result)
     {
         result = 0;
         return true;
+    }
+    if ((type == AG_EDIT || type == AG_NUMERIC) && !IsWindowEnabled(hwnd))
+    {
+        if (m == WM_ERASEBKGND)
+        {
+            result = 1;
+            return true;
+        }
+        if (m == WM_PAINT || m == WM_PRINTCLIENT)
+        {
+            PAINTSTRUCT ps{};
+            auto dc = m == WM_PRINTCLIENT ? reinterpret_cast<HDC>(w) : BeginPaint(hwnd, &ps);
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            auto colors = appearance_colors();
+            {
+                UiPaintSession draw(this, dc, r);
+                draw.fill(r, colors.background);
+                draw.finish();
+            }
+            // The HWND/text services stay disabled and retain native buffer,
+            // undo, selection and accessibility. Only inert pixels are owned here.
+            if (extension && extension->field && extension->cells)
+            {
+                for (uint32_t i = 0; i < extension->cells && i < n.caption.size(); ++i)
+                {
+                    RECT cell = extension->grid_bounds;
+                    cell.left += int(i) * extension->cell_extent;
+                    cell.right = cell.left + extension->cell_extent;
+                    ui_text(this, dc, cell, std::wstring_view(n.caption).substr(i, 1), n.style.font_role,
+                            colors.text, AG_UI_ALIGN_CENTER, false, false);
+                }
+                extension->paint_grid(dc);
+            }
+            else
+            {
+                RECT format{};
+                SendMessageW(hwnd, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&format));
+                auto alignment = n.style.alignment;
+                if (alignment == AG_UI_ALIGN_AUTO)
+                    alignment = style_flags & AG_STYLE_ALIGN_RIGHT    ? AG_UI_ALIGN_RIGHT
+                                : style_flags & AG_STYLE_ALIGN_CENTER ? AG_UI_ALIGN_CENTER
+                                : type == AG_NUMERIC                  ? AG_UI_ALIGN_RIGHT
+                                                                      : AG_UI_ALIGN_LEFT;
+                ui_text(this, dc, format, n.caption, n.style.font_role, colors.text, alignment, false, false);
+            }
+            if (m == WM_PAINT)
+                EndPaint(hwnd, &ps);
+            result = 0;
+            return true;
+        }
     }
     if (m == WM_ERASEBKGND &&
         (type == AG_PANEL || type == AG_LABEL || type == AG_SLIDER || type == AG_CHECKBOX))

@@ -290,6 +290,8 @@ void ui_text(Object *o, HDC dc, RECT box, std::wstring_view text, uint32_t role,
     auto &font = ui_font(o, role, selected);
     const auto saved = SaveDC(dc);
     SelectObject(dc, font.font);
+    // Owner/print DCs may carry a prior control's alignment/current position.
+    SetTextAlign(dc, TA_LEFT | TA_TOP | TA_NOUPDATECP);
     SetTextColor(dc, rgb(ink));
     SetBkMode(dc, TRANSPARENT);
     IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);

@@ -171,8 +171,11 @@ struct Popup final : Object
         wincheck(GetMonitorInfoW(MonitorFromRect(&source_rect, MONITOR_DEFAULTTONEAREST), &monitor),
                  L"Popup work area unavailable");
         const auto scale = use_popup_dpi ? dpi(hwnd) : dpi(anchor);
+        const int frame =
+            presentation ? std::max(0, int(std::lround(presentation->profile.border_width * scale / 96.f)))
+                         : 0;
         const int gap = MulDiv(6, scale, 96),
-                  padding = presentation && !horizontal ? 0 : MulDiv(4, scale, 96);
+                  padding = frame + (presentation && !horizontal ? 0 : MulDiv(4, scale, 96));
         const int head = presentation
                              ? (!header_text.empty() || !secondary_text.empty() ? MulDiv(44, scale, 96) : 0)
                          : GetWindowTextLengthW(header) ? MulDiv(28, scale, 96)
@@ -239,7 +242,8 @@ struct Popup final : Object
         if (destination)
         {
             ShowWindow(destination, destination_height ? SW_SHOWNA : SW_HIDE);
-            MoveWindow(destination, padding, height - footer, w - 2 * padding, destination_height, TRUE);
+            MoveWindow(destination, padding, height - padding - footer, w - 2 * padding, destination_height,
+                       TRUE);
         }
         MoveWindow(list->hwnd, padding, padding + head, w - 2 * padding,
                    std::max(1, height - head - footer - 2 * padding), TRUE);
@@ -248,11 +252,11 @@ struct Popup final : Object
                          palette_column_width > 0 ? std::lround(palette_column_width * scale / 96.f) : row,
                          0);
         const int action_gap = presentation ? MulDiv(8, scale, 96) : 0;
-        const int action_padding = presentation ? MulDiv(10, scale, 96) : padding;
+        const int action_padding = presentation ? frame + MulDiv(10, scale, 96) : padding;
         const int button_width =
             action_count ? (w - 2 * action_padding - int(action_count - 1) * action_gap) / int(action_count)
                          : 0;
-        const int button_top = height - action_height + (presentation ? MulDiv(10, scale, 96) : 0);
+        const int button_top = height - padding - action_height + (presentation ? MulDiv(10, scale, 96) : 0);
         const int button_height = presentation ? MulDiv(33, scale, 96) : action_height - padding;
         for (uint32_t i = 0; i < 3; ++i)
             if (buttons[i])
@@ -492,13 +496,18 @@ struct Popup final : Object
                 RECT r{};
                 GetClientRect(h, &r);
                 UiPaintSession draw(p, dc, r);
-                draw.box(r, ui_paint(p, false, false, false), false, false);
+                const LONG frame =
+                    std::max(0L, LONG(std::lround(p->presentation->profile.border_width * dpi(h) / 96.f)));
+                draw.fill(r, p->presentation->profile.border);
+                RECT inner{frame, frame, std::max(frame, r.right - frame), std::max(frame, r.bottom - frame)};
+                draw.fill(inner, p->presentation->profile.surface);
                 if (p->action_count || p->editing || !p->destination_text.empty())
                 {
                     const int footer = MulDiv((p->action_count || p->editing ? 53 : 0) +
                                                   (!p->destination_text.empty() ? 26 : 0),
                                               dpi(h), 96);
-                    RECT area{1, std::max(1L, r.bottom - footer), r.right - 1, r.bottom - 1};
+                    RECT area{frame, std::max(frame, r.bottom - frame - footer), r.right - frame,
+                              r.bottom - frame};
                     draw.fill(area, p->presentation->profile.menu_footer);
                     draw.line({area.left, area.top}, {area.right, area.top}, p->presentation->profile.rule,
                               1);
@@ -1110,7 +1119,7 @@ struct Swatch final : Object
             column =
                 std::max(column, ui_text_width(popup->list.get(), row.primary, AG_UI_FONT_SECONDARY) + 16);
         popup->palette_column_width = column;
-        popup->width = column * float(popup->list->rows.size()) + 8;
+        popup->width = column * float(popup->list->rows.size()) + 8 + 2 * n.profile.border_width;
         popup->list->appearance_changed();
         Object::appearance_changed();
     }

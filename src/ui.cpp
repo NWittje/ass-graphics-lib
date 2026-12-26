@@ -231,11 +231,34 @@ struct List final : Object
         n.owner = this;
         auto ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~LONG_PTR(WS_EX_CLIENTEDGE));
-        if (popup)
-            SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) & ~LONG_PTR(WS_BORDER));
+        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) & ~LONG_PTR(WS_BORDER));
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(ui_font(this, n.style.font_role).font), TRUE);
         SendMessageW(hwnd, LB_SETITEMHEIGHT, 0, std::lround(row_height * dpi(hwnd) / 96.f));
         Object::appearance_changed();
+    }
+    int appearance_frame() const
+    {
+        return presentation && !popup
+                   ? std::max(0, int(std::lround(presentation->profile.border_width * dpi(hwnd) / 96.f)))
+                   : 0;
+    }
+    void paint_frame(HDC dc)
+    {
+        const int frame = appearance_frame();
+        if (!frame)
+            return;
+        RECT window{};
+        GetWindowRect(hwnd, &window);
+        RECT r{0, 0, window.right - window.left, window.bottom - window.top};
+        auto saved = SaveDC(dc);
+        ExcludeClipRect(dc, frame, frame, r.right - frame, r.bottom - frame);
+        auto color =
+            IsWindowEnabled(hwnd) ? presentation->profile.border : presentation->profile.disabled_border;
+        SetDCBrushColor(dc, RGB(BYTE(color.r * 255), BYTE(color.g * 255), BYTE(color.b * 255)));
+        FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        RestoreDC(dc, saved);
     }
     void appearance_metrics(const wchar_t *text, float width, ag_ui_metrics &m) override
     {
@@ -511,6 +534,33 @@ struct List final : Object
         Dispatch input(p);
         try
         {
+            if (p->presentation && !p->popup)
+            {
+                if (m == WM_NCCALCSIZE)
+                {
+                    auto result = DefSubclassProc(h, m, w, l);
+                    auto r =
+                        w ? &reinterpret_cast<NCCALCSIZE_PARAMS *>(l)->rgrc[0] : reinterpret_cast<RECT *>(l);
+                    const int frame = p->appearance_frame();
+                    InflateRect(r, -frame, -frame);
+                    return result;
+                }
+                if (m == WM_NCPAINT)
+                {
+                    auto result = DefSubclassProc(h, m, w, l);
+                    auto dc = GetWindowDC(h);
+                    p->paint_frame(dc);
+                    ReleaseDC(h, dc);
+                    return result;
+                }
+                if (m == WM_PRINT)
+                {
+                    auto result = DefSubclassProc(h, m, w, l);
+                    if (l & PRF_NONCLIENT)
+                        p->paint_frame(reinterpret_cast<HDC>(w));
+                    return result;
+                }
+            }
             if (m == WM_LBUTTONDOWN || (p->popup && m == WM_LBUTTONDBLCLK))
             {
                 POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
