@@ -15,8 +15,10 @@ extern "C"
        Commit containers before measuring/placing their children. No borrowed
        array survives the call. Defer participant/ancestor destruction, rebinding
        and recursive layout until return. Native failure is not a rollback.
-       Ordinary content paint stays queued; existing parent background erasure
-       may run synchronously. This is not an atomic DC/DWM frame snapshot. */
+       Pending visible native UI leaf clients and their owned adornments paint
+       synchronously after placement, including dirt inherited from a parent move.
+       Clean targets do no paint work. Panels are not tree-drained; graphics frame
+       submissions stay queued. This is not an atomic DC/DWM frame snapshot. */
     AG_API ag_result ag_bounds_set_many(const ag_placement *placements, uint32_t count);
 #ifdef __cplusplus
 }

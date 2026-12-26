@@ -502,6 +502,52 @@ void Control::appearance_changed()
     appearance_layout();
     Object::appearance_changed();
 }
+void ui_present_geometry(Object *object)
+{
+    Control *control{};
+    if (object->kind == Kind::Control)
+    {
+        control = static_cast<Control *>(object);
+        if (control->type == AG_PANEL || (object->presentation && object->presentation->paint_hold))
+            return;
+    }
+    else if (object->kind != Kind::UiList && object->kind != Kind::UiSwatch)
+        return; // Data snapshots and GPU/Canvas frame adoption stay queued.
+    const auto present = [](HWND window)
+    {
+        if (!window || !IsWindowVisible(window) || IsIconic(GetAncestor(window, GA_ROOT)) ||
+            !GetUpdateRect(window, nullptr, FALSE))
+            return;
+        RECT visible{};
+        if (!GetWindowRect(window, &visible))
+            return;
+        for (auto parent = GetParent(window); parent; parent = GetParent(parent))
+        {
+            RECT clip{};
+            if (!GetClientRect(parent, &clip))
+                return;
+            MapWindowPoints(parent, nullptr, reinterpret_cast<POINT *>(&clip), 2);
+            if (!IntersectRect(&visible, &visible, &clip))
+                return;
+            if (!(GetWindowLongPtrW(parent, GWL_STYLE) & WS_CHILD))
+                break; // An owned top-level window is not clipped to its owner.
+        }
+        // Finish only this pending client image. Normal WM_PAINT retains native
+        // edit/selection state, uses ready button pixels and owns validation.
+        wincheck(UpdateWindow(window), L"Pending UI geometry presentation failed");
+    };
+    present(object->hwnd);
+    if (control)
+    {
+        present(control->value_label);
+        if (object->presentation)
+            for (auto window : object->presentation->label_windows)
+                present(window);
+        if (control->extension)
+            for (auto window : control->extension->grid_windows)
+                present(window);
+    }
+}
 bool Control::appearance_draw_item(const DRAWITEMSTRUCT &source, bool present)
 {
     if (!presentation)

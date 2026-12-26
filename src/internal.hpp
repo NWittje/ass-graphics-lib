@@ -280,6 +280,7 @@ void ui_metrics_base(Object *, const wchar_t *, float, ag_ui_metrics &);
 void ui_invalidate(Object *, bool descendants = false);
 void ui_fill(Object *, HDC, RECT, ag_color);
 void ui_present(UiPresentation &, HDC, RECT);
+void ui_present_geometry(Object *);
 BOOL place_window(HWND, int, int, int, int);
 void show_child(HWND, bool);
 // Compose opaque custom pixels without exposing background before literal text.

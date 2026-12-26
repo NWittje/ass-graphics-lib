@@ -504,26 +504,30 @@ ag_result ag_bounds_set_many(const ag_placement *placements, uint32_t count)
                 visible |= IsWindowVisible(p->hwnd) != FALSE;
                 ++changed;
             }
-            if (!changed)
-                return;
-            auto batch = BeginDeferWindowPos(changed);
-            wincheck(batch != nullptr, L"Cannot begin sibling placement");
-            for (const auto &entry : plan)
+            if (changed)
             {
-                if (!entry.changed)
-                    continue;
-                const auto &r = entry.pixels;
-                // DEFERERASE is a SetWindowPos flag, not a supported HDWP flag.
-                batch = DeferWindowPos(batch, entry.object->hwnd, nullptr, r.left, r.top, r.right - r.left,
+                auto batch = BeginDeferWindowPos(changed);
+                wincheck(batch != nullptr, L"Cannot begin sibling placement");
+                for (const auto &entry : plan)
+                {
+                    if (!entry.changed)
+                        continue;
+                    const auto &r = entry.pixels;
+                    // DEFERERASE is a SetWindowPos flag, not a supported HDWP flag.
+                    batch =
+                        DeferWindowPos(batch, entry.object->hwnd, nullptr, r.left, r.top, r.right - r.left,
                                        r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | entry.flags);
-                wincheck(batch != nullptr, L"Cannot prepare sibling placement");
+                    wincheck(batch != nullptr, L"Cannot prepare sibling placement");
+                }
+                // Clear only already-pending parent background, without generating a
+                // content paint or invalidating the subtree. Native commit erases its
+                // newly exposed child footprints in the same normal update cycle.
+                if (visible)
+                    RedrawWindow(parent, nullptr, nullptr, RDW_ERASENOW | RDW_NOCHILDREN);
+                wincheck(EndDeferWindowPos(batch), L"Sibling placement failed");
             }
-            // Clear only already-pending parent background, without generating a
-            // content paint or invalidating the subtree. Native commit erases its
-            // newly exposed child footprints in the same normal update cycle.
-            if (visible)
-                RedrawWindow(parent, nullptr, nullptr, RDW_ERASENOW | RDW_NOCHILDREN);
-            wincheck(EndDeferWindowPos(batch), L"Sibling placement failed");
+            for (const auto &entry : plan)
+                ui_present_geometry(entry.object);
         });
 }
 

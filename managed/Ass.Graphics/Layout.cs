@@ -11,7 +11,7 @@ public struct NativePlacement
 
 public readonly record struct Placement(GraphicsObject Object, Rect Bounds);
 
-/// <summary>Synchronous UI-thread placement of children sharing one native parent.</summary>
+/// <summary>UI-thread sibling geometry/presentation barrier. Listed dirty native UI clients paint synchronously; graphics snapshots stay queued.</summary>
 public static unsafe class Layout
 {
     public static void Place(ReadOnlySpan<Placement> placements)
